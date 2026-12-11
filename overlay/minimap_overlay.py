@@ -141,9 +141,12 @@ def read_arrow_mode(path):
     return "both"
 
 
-def map_layers(game, profile, level, cache_folder=None, shared_folder=None, relay_inbox=None):
+def map_layers(game, profile, level, cache_folder=None, shared_folder=None, relay_inbox=None, *, prepare_driving=False):
     from render import MapLayers
-    return MapLayers(load_level(game, profile, level, cache_folder, shared_folder, relay_inbox))
+    scene = MapLayers(load_level(game, profile, level, cache_folder, shared_folder, relay_inbox))
+    if prepare_driving:
+        scene.prepare_driving()
+    return scene
 
 
 def runtime_layers(api, level, existing):
@@ -153,7 +156,9 @@ def runtime_layers(api, level, existing):
         return None
     data = LevelData(existing.name, roads, existing.points, existing.terrain, True, existing.cache_entry)
     data.save_cache()
-    return MapLayers(data)
+    scene = MapLayers(data)
+    scene.prepare_driving()
+    return scene
 
 
 def prepare_startup_update(build, destination):
@@ -702,7 +707,7 @@ class Overlay:
             shared_folder = getattr(self.args, "shared_maps", None)
             job = self.worker.submit(map_layers, self.args.game, self.args.profile,
                                      self.level, self.data_folder / "maps", shared_folder,
-                                     self.relay.inbox if self.relay else None)
+                                     self.relay.inbox if self.relay else None, prepare_driving=True)
             self.level_job = self.level, job
 
     def refresh_camera(self, now):
@@ -811,6 +816,8 @@ class Overlay:
             return  # Reuse the current HUD raster when the window becomes visible again.
         center, _ = self.map_viewport()
         if not self.scene or not self.scene.segments or (not self.pose and center is None) or self.road_job:
+            return
+        if self.scene.driving_layer is not None and center is None:
             return
         x, y = center or (self.pose.x, self.pose.y)
         radius = math.hypot(width, height) / (2 * scale)

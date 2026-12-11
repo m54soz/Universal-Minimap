@@ -79,6 +79,27 @@ class OverlayTests(unittest.TestCase):
             draw_map(size, Pose(250, 0, 0, 30, 0.5), 0.5, zoom, scene, raster, ())
             draw_terrain.assert_called_once()
 
+    def test_driving_view_pans_across_one_prerendered_map_without_scheduling_new_tiles(self):
+        roads = [([[-900, 0, 0, 9], [-600, 0, 0, 9]], 1),
+                 ([[700, 0, 0, 9], [900, 0, 0, 9]], 1)]
+        scene = MapLayers(LevelData("Fixture", roads, [], []))
+        scene.prepare_driving()
+        layer = scene.driving_layer
+        self.assertLessEqual(max(layer.image.size), scene.DRIVING_SIDE)
+        overlay = Overlay.__new__(Overlay)
+        overlay.scene, overlay.worker = scene, Mock()
+        overlay.level_job = overlay.graph_job = overlay.road_job = overlay.map_preview = None
+        overlay.camera_available = False
+        overlay.keys = SimpleNamespace(visible=True)
+        overlay.map_viewport = Mock(return_value=(None, 80))
+        for x in (-750, 800):
+            overlay.pose = Pose(x, 0, 0, 30, 0.5)
+            overlay.update_assets(1.0, 1.0, 160, 160)
+            self.assertIsNotNone(layer.project((160, 160), x, 0, 1, 0.5).getbbox())
+        scene.prepare_driving()
+        self.assertIs(scene.driving_layer, layer)
+        overlay.worker.submit.assert_not_called()
+
     def test_map_cache_reads_in_chunks_and_rejects_oversized_data(self):
         obj = {"name": "Fixture", "roads": [[[], 1]], "points": [], "terrain": [], "runtime_roads": False}
         payload = json.dumps({"signature": "fixture", "data": obj}).encode()

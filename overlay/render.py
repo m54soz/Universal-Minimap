@@ -209,10 +209,12 @@ class RoadRaster:
 
 class MapLayers:
     CELL = 256
+    DRIVING_SIDE = 3072
 
     def __init__(self, level, *, preview_only=False):
         self.level = level
         self.preview_only = preview_only
+        self.driving_layer = None
         bounds = [sample[0] for sample in level.terrain]
         self.terrain = []
         for index, sample in enumerate(level.terrain):
@@ -220,6 +222,8 @@ class MapLayers:
             if layer:
                 self.terrain.append(layer)
         self.cells, self.long, self.segments = {}, [], []
+        min_x = min_y = math.inf
+        max_x = max_y = -math.inf
         for nodes, grip in level.roads:
             samples = outline_points(nodes)
             for left, right in zip(samples, samples[1:]):
@@ -228,6 +232,8 @@ class MapLayers:
                 self.segments.append(segment)
                 xa, xb = min(left[3], left[5], right[3], right[5]), max(left[3], left[5], right[3], right[5])
                 ya, yb = min(left[4], left[6], right[4], right[6]), max(left[4], left[6], right[4], right[6])
+                min_x, max_x = min(min_x, xa), max(max_x, xb)
+                min_y, max_y = min(min_y, ya), max(max_y, yb)
                 x1, x2, y1, y2 = (math.floor(v / self.CELL) for v in (xa, xb, ya, yb))
                 if (x2 - x1 + 1) * (y2 - y1 + 1) > 128:
                     self.long.append(i)
@@ -235,6 +241,33 @@ class MapLayers:
                 for ix in range(x1, x2 + 1):
                     for iy in range(y1, y2 + 1):
                         self.cells.setdefault((ix, iy), []).append(i)
+        self.road_bounds = (min_x, min_y, max_x, max_y) if self.segments else None
+
+    def prepare_driving(self):
+        """Draw the whole level once, with a bounded image for large custom maps."""
+        if self.driving_layer is not None:
+            return
+        bounds = [layer.coverage for layer in self.terrain if layer.coverage is not None]
+        if self.road_bounds is not None:
+            bounds.append(self.road_bounds)
+        if not bounds:
+            return
+        left = min(rect[0] for rect in bounds) - 12
+        bottom = min(rect[1] for rect in bounds) - 12
+        right = max(rect[2] for rect in bounds) + 12
+        top = max(rect[3] for rect in bounds) + 12
+        width, height = right - left, top - bottom
+        density = min(3, (self.DRIVING_SIDE - 1) / max(width, height))
+        size = math.ceil(width * density), math.ceil(height * density)
+        try:
+            image = Image.new("RGBA", size)
+            x, y = left + size[0] / (2 * density), top - size[1] / (2 * density)
+            for terrain in self.terrain:
+                terrain.paint_north_up(image, x, y, density)
+            self.paint_roads(image, range(len(self.segments)), left, top, density, 1, 1)
+            self.driving_layer = Layer(image, left, top, density)
+        except MemoryError:
+            return  # Regional tiles remain available if a whole-map image won't fit.
 
     def roads(self, x, y, scale, radius, *, include_terrain=False):
         # Reuse this north-up image as the vehicle moves and the camera orbits.
@@ -244,7 +277,6 @@ class MapLayers:
         side = min(2048, max(4, math.ceil(2 * extent * density)))
         density = side / (2 * extent)
         image = Image.new("RGBA", (side, side))
-        canvas = ImageDraw.Draw(image)
         ids = set(self.long)
         first_x, last_x = math.floor((x - extent) / self.CELL), math.floor((x + extent) / self.CELL)
         first_y, last_y = math.floor((y - extent) / self.CELL), math.floor((y + extent) / self.CELL)
@@ -257,27 +289,9 @@ class MapLayers:
                 if first_x <= ix <= last_x and first_y <= iy <= last_y:
                     ids.update(segments)
         left, top = x - extent, y + extent
-
-        def at(segment, index):
-            return ((segment[index] - left) * density, (top - segment[index + 1]) * density)
-
-        layers = {}
-        for index in sorted(ids):
-            a, b, grip = self.segments[index]
-            altitude = math.floor((a[2] + b[2]) / 8)
-            color = PAVED_ROAD if grip >= 0.9 else DIRT_ROAD if grip >= 0.25 else TRAIL_ROAD
-            layers.setdefault(altitude, []).append((at(a, 3), at(b, 3), at(b, 5), at(a, 5),
-                                                   at(a, 0), at(b, 0), color))
         outline_width = max(1, round(1.15 * density / scale))
         center_width = max(1, round(density / scale))
-        for altitude in sorted(layers):
-            segments = layers[altitude]
-            for a0, b0, b1, a1, *_ in segments:
-                canvas.line((a0, b0), fill=ROAD_EDGE, width=outline_width)
-                canvas.line((a1, b1), fill=ROAD_EDGE, width=outline_width)
-            for a0, b0, b1, a1, start, end, color in segments:
-                canvas.polygon((a0, b0, b1, a1), fill=color)
-                canvas.line((start, end), fill=color, width=center_width)
+        self.paint_roads(image, sorted(ids), left, top, density, outline_width, center_width)
         # Filter the supersampled roads once when the cache is built. Rotation
         # can then use the cheaper bilinear transform on each displayed frame.
         display_side = min(side, max(4, math.ceil(3.5 * extent * scale)))
@@ -286,14 +300,34 @@ class MapLayers:
             density = display_side / (2 * extent)
         includes_terrain = bool(include_terrain and self.terrain)
         if includes_terrain:
-            # Driving reuses this tile across many frames. Project roads and
-            # terrain together so a turning minimap needs only one transform.
             ground = Image.new("RGBA", image.size)
             for terrain in self.terrain:
                 terrain.paint_north_up(ground, x, y, density)
             ground.alpha_composite(image.convert("RGBA"))
             image = ground
         return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement, includes_terrain)
+
+    def paint_roads(self, image, ids, left, top, density, outline_width, center_width):
+        canvas = ImageDraw.Draw(image)
+
+        def at(segment, index):
+            return ((segment[index] - left) * density, (top - segment[index + 1]) * density)
+
+        layers = {}
+        for index in ids:
+            a, b, grip = self.segments[index]
+            altitude = math.floor((a[2] + b[2]) / 8)
+            color = PAVED_ROAD if grip >= 0.9 else DIRT_ROAD if grip >= 0.25 else TRAIL_ROAD
+            layers.setdefault(altitude, []).append((at(a, 3), at(b, 3), at(b, 5), at(a, 5),
+                                                   at(a, 0), at(b, 0), color))
+        for altitude in sorted(layers):
+            segments = layers[altitude]
+            for a0, b0, b1, a1, *_ in segments:
+                canvas.line((a0, b0), fill=ROAD_EDGE, width=outline_width)
+                canvas.line((a1, b1), fill=ROAD_EDGE, width=outline_width)
+            for a0, b0, b1, a1, start, end, color in segments:
+                canvas.polygon((a0, b0, b1, a1), fill=color)
+                canvas.line((start, end), fill=color, width=center_width)
 
 
 def visible_fraction(a, b, width, height):
@@ -386,10 +420,14 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
     for yi in range(math.floor((y - radius) / spacing), math.ceil((y + radius) / spacing)):
         wy = yi * spacing
         draw.line((at(x - radius, wy), at(x + radius, wy)), fill="#1e2e3c")
-    cached_view = roads and roads.contains(x, y, radius)
-    layers = list(scene.terrain) if scene is not None and not (cached_view and roads.includes_terrain) else []
-    if cached_view:
-        layers.append(roads.layer)
+    driving_layer = scene.driving_layer if scene is not None and not map_preview else None
+    if driving_layer is not None:
+        layers = (driving_layer,)
+    else:
+        cached_view = roads and roads.contains(x, y, radius)
+        layers = list(scene.terrain) if scene is not None and not (cached_view and roads.includes_terrain) else []
+        if cached_view:
+            layers.append(roads.layer)
     for layer in layers:
         if not rotation:
             layer.paint_north_up(map_image, x, y, scale)
