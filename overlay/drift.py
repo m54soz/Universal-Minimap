@@ -559,6 +559,23 @@ class Leg:
     road: bool
     guide: list[Point] | None
 
+    @cached_property
+    def guide_runs(self):
+        runs = []
+        run = []
+        guide = self.guide or ()
+        for index, (a, b) in enumerate(zip(guide, guide[1:])):
+            if max(distance(a, self.points[index]), distance(b, self.points[index + 1])) > 0.24:
+                if not run:
+                    run.append(a)
+                run.append(b)
+            elif run:
+                runs.append(run)
+                run = []
+        if run:
+            runs.append(run)
+        return runs
+
 
 @dataclass
 class Plan:

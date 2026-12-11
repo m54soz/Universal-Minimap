@@ -46,8 +46,9 @@ from relay_sync import RelaySync
 from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, download_map_cache, read_linked_account,
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
-from PIL import Image, ImageColor, ImageDraw
-from render import DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, map_projection, paint_grid, terrain_layer
+from PIL import Image, ImageChops, ImageColor, ImageDraw
+from render import (DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, draw_trail, map_projection,
+                    paint_grid, terrain_layer)
 from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
 import ui_theme as theme
 
@@ -98,6 +99,7 @@ class OverlayTests(unittest.TestCase):
         overlay.render(350, 300, 1.10)
         self.assertEqual(overlay.hud_worker.submit.call_count, 2)
         self.assertEqual(overlay.hud_worker.submit.call_args.kwargs["center"], (21, 0))
+        overlay.roads = object()  # A new tile region must not interrupt motion of the displayed frame.
         overlay.pose = Pose(23, 0, 0, 100, 0)
         overlay.render(350, 300, 1.13)
         self.assertEqual(overlay.hud_worker.submit.call_count, 2)
@@ -179,6 +181,44 @@ class OverlayTests(unittest.TestCase):
                                    Image.Resampling.BILINEAR)
         self.assertEqual(layer.image.mode, "RGBa")
         self.assertEqual(layer.project(size, 0, 0, 1, angle).tobytes(), expected.tobytes())
+
+    def test_opaque_projection_preserves_atlas_pixels_and_leaves_edge_fades_to_compositing(self):
+        atlas = Image.new("RGBA", (55, 65))
+        draw = ImageDraw.Draw(atlas)
+        draw.rectangle((4, 4, 49, 60), fill=(181, 62, 12, 255))
+        draw.line((7, 7, 48, 56), fill=(30, 170, 60, 255), width=3)
+        layer = Layer(atlas, -25, 30, 1.5)
+        for angle in (0.23, -1.7, math.pi):
+            args = ((48, 35), -7, 8, 4.5, angle)
+            projected = layer.project_opaque(*args)
+            original = layer.project(*args).convert("RGB")
+            self.assertIsNotNone(projected)
+            error = ImageChops.difference(projected, original)
+            self.assertLessEqual(max(high for _, high in error.getextrema()), 1)
+        self.assertIsNone(layer.project_opaque((48, 35), -20, 25, 4.5, 0.4))
+
+    def test_batched_trail_and_guidance_match_the_individual_strokes(self):
+        trail = ((-100, -35, True), (10, 25, False), (20, -11, False), (30, 19, True), (8, 55, False))
+        guide = [(x, y, 0) for x, y, _ in trail]
+        points = [(x, y + offset, 0) for (x, y, _), offset in zip(guide, (0, 4, 0, 0, 1))]
+        route = Plan([], [Leg(points, 160, True, guide)], 160, line=tuple(points))
+        size = (150, 150)
+        project = map_projection(size, 0, 0, 1.5, 0.34)
+        expected = Image.new("RGB", size)
+        expected_draw = ImageDraw.Draw(expected)
+        draw_route(expected_draw, route, project, *size, False, True, None)
+        for a, b in zip(guide, guide[1:]):
+            if a != guide[2]:  # The two endpoints of this segment are unshifted.
+                expected_draw.line((project(*a[:2]), project(*b[:2])), fill=GUIDE_COLOR, width=2)
+        for a, b in zip(trail, trail[1:]):
+            if not b[2]:
+                expected_draw.line((project(*a[:2]), project(*b[:2])), fill="#58a3aa", width=2)
+
+        actual = Image.new("RGB", size)
+        actual_draw = ImageDraw.Draw(actual)
+        draw_route(actual_draw, route, project, *size, True, True, None)
+        draw_trail(actual_draw, trail, project)
+        self.assertEqual(actual.tobytes(), expected.tobytes())
 
     def test_driving_raster_projects_terrain_only_once_and_falls_back_outside_its_tile(self):
         sample = ((-300, -300, 300, 300), 13, [20] * (13 * 13), None)

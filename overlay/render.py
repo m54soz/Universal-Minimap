@@ -65,16 +65,41 @@ class Layer:
         left, bottom, right, top = self.coverage
         return left <= x + width and right >= x - width and bottom <= y + height and top >= y - height
 
-    def project(self, size, x, y, scale, angle, resampling=Image.Resampling.BILINEAR):
+    def affine(self, size, x, y, scale, angle):
         w, h = size
         cosine = math.cos(angle) * self.pixels_per_metre / scale
         sine = math.sin(angle) * self.pixels_per_metre / scale
         offset_x = (x - self.left) * self.pixels_per_metre - cosine * w / 2 + sine * h / 2
         offset_y = (self.top - y) * self.pixels_per_metre - sine * w / 2 - cosine * h / 2
-        patch = self.image.transform(size, Image.Transform.AFFINE,
-                                     (cosine, -sine, offset_x, sine, cosine, offset_y),
-                                     resampling)
+        return cosine, -sine, offset_x, sine, cosine, offset_y
+
+    def project(self, size, x, y, scale, angle, resampling=Image.Resampling.BILINEAR):
+        patch = self.image.transform(size, Image.Transform.AFFINE, self.affine(size, x, y, scale, angle), resampling)
         return patch.convert("RGBA") if patch.mode == "RGBa" else patch
+
+    @cached_property
+    def alpha(self):
+        return self.image.getchannel("a")
+
+    def project_opaque(self, size, x, y, scale, angle):
+        """Skip the grid and blend only when every sampled source pixel is opaque."""
+        if self.image.mode != "RGBa":
+            return None
+        a, b, c, d, e, f = self.affine(size, x, y, scale, angle)
+        w, h = size
+        xs = c, c + a * w, c + b * h, c + a * w + b * h
+        ys = f, f + d * w, f + e * h, f + d * w + e * h
+        # Include neighbors used by Pillow's bilinear sampler.
+        left, top = math.floor(min(xs)) - 1, math.floor(min(ys)) - 1
+        right, bottom = math.ceil(max(xs)) + 1, math.ceil(max(ys)) + 1
+        if left < 0 or top < 0 or right > self.image.width or bottom > self.image.height:
+            return None
+        box = left, top, right, bottom
+        if self.alpha.crop(box).getextrema()[0] != 255:
+            return None
+        source = self.image.crop(box).convert("RGBA").convert("RGB")
+        return source.transform(size, Image.Transform.AFFINE, (a, b, c - left, d, e, f - top),
+                                Image.Resampling.BILINEAR)
 
     def paint_north_up(self, target, x, y, scale):
         # Resize just the visible part of a world-aligned layer. The generic
@@ -325,18 +350,24 @@ class MapLayers:
             and self.segment_bounds[i][1] <= top and self.segment_bounds[i][3] >= bottom))
 
     def driving_roads(self, x, y, scale, radius, spacing):
-        # Leave room to move while the next region loads. Align its tiles to a
-        # world pixel grid so overlapping requests reuse the same pixels.
+        # Calculate density independently of how much offscreen map is requested.
+        # Requests at this zoom reuse the same world pixels as the car moves.
         movement = min(max(96, radius * 0.45), max(16, 1024 / scale - radius - 12))
         extent = radius + movement + 12
-        side = min(2048, math.ceil(2 * extent * 1.5 * scale))
-        density = side / (2 * extent)
+        full_side = min(2048, math.ceil(2 * extent * 1.5 * scale))
+        density = full_side / (2 * extent)
+        # Keep a smaller region ready around the visible map. The tile cache
+        # fills in the next strip as needed instead of drawing it all at startup.
+        inset = math.floor(movement * 0.48 * density)
+        side = full_side - 2 * inset
+        left = round((x - extent) * density) + inset
+        top = round((-y - extent) * density) + inset
+        extent = side / (2 * density)
         settings = density, scale, spacing
         if settings != self.driving_tile_settings:
             self.driving_tiles.clear()
             self.driving_tile_settings = settings
         image = Image.new("RGB", (side, side))
-        left, top = round((x - extent) * density), round((-y - extent) * density)
         span = self.TILE_SIDE
         for row in range(top // span, (top + side - 1) // span + 1):
             for column in range(left // span, (left + side - 1) // span + 1):
@@ -352,7 +383,7 @@ class MapLayers:
                 image.paste(tile, (column * span - left, row * span - top))
         world_left, world_top = left / density, -top / density
         layer = Layer(image, world_left, world_top, density)
-        return RoadRaster(layer, world_left + extent, world_top - extent, scale, extent, movement * 0.65,
+        return RoadRaster(layer, world_left + extent, world_top - extent, scale, extent, movement * 0.32,
                           bool(self.terrain), spacing)
 
     def paint_driving_tile(self, column, row, density, scale, spacing):
@@ -435,7 +466,7 @@ def draw_route(draw, route, project, width, height, drift_guide, saved, font, se
                 on_screen = list(projected)
             draw.line(on_screen, fill="#102437", width=6, joint=joint)
             draw.line(on_screen, fill=color, width=3, joint=joint)
-    for leg in route.legs:
+    for leg in route.legs if drift_guide or not full_line else ():
         if not full_line and (saved or leg.road):
             on_screen = [project(*p[:2]) for p in leg.points]
             draw.line(on_screen, fill="#102437", width=6, joint=joint)
@@ -464,9 +495,8 @@ def draw_route(draw, route, project, width, height, drift_guide, saved, font, se
                                   fill=color, width=2)
                 travel += length
         if drift_guide and leg.guide:
-            for i, (a, b) in enumerate(zip(leg.guide, leg.guide[1:])):
-                if max(point_distance(a, leg.points[i]), point_distance(b, leg.points[i+1])) > 0.24:
-                    draw.line((project(*a[:2]), project(*b[:2])), fill=GUIDE_COLOR, width=2)
+            for run in leg.guide_runs:
+                draw.line([project(p[0], p[1]) for p in run], fill=GUIDE_COLOR, width=2)
     for i, p in enumerate(() if saved else route.waypoints):
         x, y = project(*p[:2])
         if not (-8 <= x <= width + 8 and -8 <= y <= height + 8):
@@ -621,9 +651,13 @@ def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
         sampling = (Image.Resampling.NEAREST if roads.layer.pixels_per_metre >= scale * 1.15
                     else Image.Resampling.BILINEAR)
         return roads.layer.project(size, x, y, scale, rotation, sampling)
+    driving_layer = scene.driving_layer if scene is not None and not map_preview else None
+    if opaque and rotation and driving_layer is not None:
+        solid = driving_layer.project_opaque(size, x, y, scale, rotation)
+        if solid is not None:
+            return solid
     map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
     paint_grid(map_image, x, y, scale, rotation, spacing)
-    driving_layer = scene.driving_layer if scene is not None and not map_preview else None
     if driving_layer is not None:
         layers = (driving_layer,)
     else:
@@ -654,6 +688,18 @@ def location_label(name):
     return chip
 
 
+def draw_trail(draw, trail, project):
+    run = []
+    for x, y, first in trail:
+        if first:
+            if len(run) > 1:
+                draw.line(run, fill="#58a3aa", width=2)
+            run = []
+        run.append(project(x, y))
+    if len(run) > 1:
+        draw.line(run, fill="#58a3aa", width=2)
+
+
 def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
              saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False,
              compact_route=False):
@@ -667,9 +713,7 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
     map_image = draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
     draw = ImageDraw.Draw(map_image)
     font = map_font()
-    for old, new in zip(trail, list(trail)[1:]):
-        if not new[2]:
-            draw.line((at(old[0], old[1]), at(new[0], new[1])), fill="#58a3aa", width=2)
+    draw_trail(draw, trail, at)
     if scene:
         labels = []
         for wx, wy, name in scene.level.points:

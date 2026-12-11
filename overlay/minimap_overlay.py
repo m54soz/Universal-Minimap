@@ -837,7 +837,8 @@ class Overlay:
                     self.next_road_request = now + 1.0
                 else:
                     self.roads = result
-                    self.invalidate()
+                    if result.grid_spacing is None:
+                        self.invalidate()
         if self.map_preview or self.keys.visible is False:
             return  # Reuse the current HUD raster when the window becomes visible again.
         center, _ = self.map_viewport()
@@ -1126,7 +1127,9 @@ class Overlay:
         scale = min(width, height) / (zoom_range * 2)
         driving = pose is not None and center is None
         drawing_route = None if backdrop_status == "Loading map around the route…" else route
-        scope = (self.level, id(self.scene), id(roads), width, height, orientation, center, zoom_range,
+        # A replacement driving region supplies the same world coordinates.
+        # Keep panning the last frame while the worker draws with the new tiles.
+        scope = (self.level, id(self.scene), width, height, orientation, center, zoom_range,
                  id(drawing_route), self.drift_guidance, browsing, pose is not None)
         if self.frame_job is not None and self.frame_job[1].done():
             previous, job, view = self.frame_job
@@ -1140,7 +1143,6 @@ class Overlay:
                     return
                 self.present_hud_frame(result)
                 self.driving_frame = (scope, view) if view is not None else None
-                self.canvas.itemconfigure(self.image, state="normal")
                 if view is None:
                     self.position_hud_image((0, 0))
                 self.last_render = now
@@ -1160,7 +1162,7 @@ class Overlay:
             self.navigation.hide()
         if self.frame_job is not None or now < self.next_render:
             return
-        key = (scope, camera_linked, camera_issue, self.camera_online_block,
+        key = (scope, id(roads), camera_linked, camera_issue, self.camera_online_block,
                self.motion_settings, self.arrow_status, backdrop_status)
         moved = driving and (view is None or view.needs_frame(offset, rotation)
                              or (now - self.last_render > 0.2 and max(map(abs, offset)) > 1))
@@ -1239,7 +1241,7 @@ class Overlay:
             photo.paste(image)
         else:
             photo = self.photo_type(image, master=self.root)
-        self.canvas.itemconfigure(self.image, image=photo)
+        self.canvas.itemconfigure(self.image, image=photo, state="normal")
         self.photos, self.back_photo = photo, self.photos
 
     def capture(self):
