@@ -21,7 +21,7 @@ from drift import RouteStore
 from drift_arrows import ARROW_MODES, RoadArrows
 from drift_editor import DriftEditor
 from install_overlay import SYNC_FOLDER, documents_install
-from live_reload import RELOAD_EXIT, ReloadSession
+from live_reload import APP_ICON, RELOAD_EXIT, ReloadSession
 from map_cache import read_portable, write_bytes
 from map_library import MapLibrary, map_page
 from map_preview import MapPreview
@@ -1058,6 +1058,17 @@ class Overlay:
         self.root.destroy()
 
 
+def set_window_icon(window, args):
+    if sys.platform != "win32":
+        return
+    icon = (getattr(args, "install_folder", None) or Path(__file__).resolve().parent) / APP_ICON
+    if icon.is_file():
+        try:
+            window.iconbitmap(default=str(icon))
+        except tk.TclError:
+            pass
+
+
 def startup_relay_account(args, session, *, force=False):
     data = args.profile / "settings" / "universalMinimapOverlay"
     sync_folder = detect_sync_folder(args, data, Path(__file__).resolve().parent)
@@ -1083,6 +1094,7 @@ def startup_relay_account(args, session, *, force=False):
             return RelayAccess(account)
     root = tk.Tk()
     root.withdraw()
+    set_window_icon(root, args)
     approved = []
     window = LinkWindow(root, relay, approved.append, account=account, startup=True)
     if session:
@@ -1112,6 +1124,7 @@ def main():
     parser.add_argument("--demo", action="store_true", help="Simulate motion on local Jungle Rock Island assets")
     parser.add_argument("--check", action="store_true", help="Check that a map can be read without opening a window")
     parser.add_argument("--replace-overlay", action="store_true", help="Reuse an existing minimap if it is already running")
+    parser.add_argument("--show-relay-setup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reload-session", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.level and not safe_level(args.level):
@@ -1169,14 +1182,16 @@ def main():
               'or point --game at the correct BeamNG.drive folder.', file=sys.stderr)
         return 1
     reuse_running = args.replace_overlay and not args.demo
-    if reuse_running and overlay_running():
+    already_running = reuse_running and overlay_running()
+    if already_running and not args.show_relay_setup:
         return 0
     session = ReloadSession(args.reload_session) if args.reload_session else None
-    access = RelayAccess() if args.demo else startup_relay_account(args, session)
-    if access is None:
+    access = RelayAccess() if args.demo else startup_relay_account(args, session, force=args.show_relay_setup)
+    if access is None or already_running:
         return 0
     root = tk.Tk()
     root.withdraw()
+    set_window_icon(root, args)
     try:
         overlay = Overlay(root, args, session.read() if session else None, relay_access=access)
     except (OSError, ImportError, tk.TclError) as exc:

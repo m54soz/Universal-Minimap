@@ -6,7 +6,7 @@ This companion window displays your own vehicle's position while you play BeamNG
 
 1. In BeamNG, open **Options → Other → Protocols** and enable **MotionSim UDP protocol**. Set the address to **127.0.0.1**, port **4444** and update rate **60 Hz**. If MotionSim already drives another local app, choose an unused port and pass the same port with `--udp-port` to the launcher.
 2. Use **Borderless** or **Windowed** display mode so Windows can place the overlay over the game. The overlay hides while BeamNG’s Escape menu is open or another app has focus. It returns when you resume driving with BeamNG in front.
-3. Run **Universal-Minimap-Setup.exe** and click **Start Universal Minimap** when setup finishes. The files are installed under `%USERPROFILE%\Documents\universal-minimap`. The first launch creates a **Universal Minimap** desktop shortcut. Get into your vehicle, drag the top bar to move the map or drag the lower-right corner to resize it. Use the **×** to close it.
+3. Run **Universal-Minimap-Setup.exe** and click **Launch Universal Minimap** when setup finishes. Setup closes and opens the Relay account screen. The files are installed under `%USERPROFILE%\Documents\universal-minimap`. The first launch creates a **Universal Minimap** desktop shortcut and matching shortcuts for the installed launchers. Get into your vehicle, drag the top bar to move the map or drag the lower-right corner to resize it. Use the **×** to close it.
 
 The minimap saves its window size and position locally as you move or resize it, and restores them on launch. Each BeamNG profile has its own placement.
 

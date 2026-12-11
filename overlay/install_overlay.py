@@ -11,7 +11,7 @@ from time import monotonic
 
 INSTALL_FILES = (
     "Install Universal Minimap.cmd", "Start Universal Minimap.cmd", "Try Offline Demo.cmd", "READ ME.txt",
-    "README.md", "install_overlay.py",
+    "README.md", "Universal Minimap.ico", "install_overlay.py",
     "minimap_overlay.py", "beamng_data.py", "beammp_servers.py", "drift.py", "drift_arrows.py", "drift_editor.py", "live_reload.py",
     "map_cache.py", "map_library.py", "map_preview.py", "relay_browser.py", "relay_catalog.py", "relay_link.py", "relay_maps.py", "relay_routes.py", "relay_sync.py",
     "relay_upload.py", "render.py", "road_arrow_renderer.py", "tooltips.py", "ui_theme.py", "windows.py",

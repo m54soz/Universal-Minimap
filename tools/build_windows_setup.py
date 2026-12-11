@@ -94,6 +94,7 @@ def main():
         arguments = [str(compiler), "/nologo", "/target:winexe", "/platform:x64", "/optimize+",
                      f"/out:{program}", f"/reference:{framework / 'System.IO.Compression.dll'}",
                      f"/win32manifest:{Path(__file__).with_name('WindowsSetup.manifest')}",
+                     f"/win32icon:{SOURCE / 'Universal Minimap.ico'}",
                      f"/resource:{config},setup.config"]
         if not options.payload_url:
             arguments.append(f"/resource:{payload},setup.payload")

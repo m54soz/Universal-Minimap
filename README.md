@@ -7,7 +7,7 @@ A standalone Windows overlay for single-player and BeamMP. The minimap uses Moti
 Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minimap/releases/latest/download/Universal-Minimap-Setup.exe) from the current release.
 
 1. Run **Universal-Minimap-Setup.exe**. It downloads the minimap and its Windows runtime into `%USERPROFILE%\Documents\universal-minimap`.
-2. Click **Start Universal Minimap** when setup finishes. The first launch creates a **Universal Minimap** desktop shortcut.
+2. Click **Launch Universal Minimap** when setup finishes. Setup closes and opens the Relay account screen. The first launch creates a **Universal Minimap** desktop shortcut.
 3. In BeamNG, set the display to **Borderless** or **Windowed**. Enable **MotionSim UDP protocol** in **Options → Other → Protocols** and use **127.0.0.1** on port **4444**.
 4. Enter a vehicle. Use **[** and **]** to zoom, or hold **2** and scroll. Use **Preview** for the large map and **Drift Route** to create or edit a route.
 

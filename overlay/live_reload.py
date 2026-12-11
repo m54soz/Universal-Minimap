@@ -12,24 +12,34 @@ import time
 RELOAD_EXIT = 75
 SCAN_SECONDS = 0.5
 BOOT_SECONDS = 10
+APP_ICON = "Universal Minimap.ico"
 SHORTCUT_MARKER = ".desktop-shortcut-created"
+SHORTCUT_VERSION = "icon-1"
 
 SHORTCUT_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
-$launcher = $env:UNIVERSAL_MINIMAP_LAUNCHER
+$folder = $env:UNIVERSAL_MINIMAP_FOLDER
+$icon = [IO.Path]::Combine($folder, 'Universal Minimap.ico') + ',0'
 $shell = New-Object -ComObject WScript.Shell
-$desktop = if ($env:UNIVERSAL_MINIMAP_DESKTOP) { $env:UNIVERSAL_MINIMAP_DESKTOP } else {
-    $shell.SpecialFolders.Item('Desktop')
-}
-if (-not [IO.Directory]::Exists($desktop)) { exit 1 }
-$path = [IO.Path]::Combine($desktop, 'Universal Minimap.lnk')
-if (-not [IO.File]::Exists($path)) {
-    $temporary = [IO.Path]::Combine($desktop, [Guid]::NewGuid().ToString() + '.lnk')
+function Set-MinimapShortcut($directory, $name, $command, $description) {
+    $target = [IO.Path]::Combine($folder, $command)
+    if (-not [IO.File]::Exists($target)) { return }
+    $path = [IO.Path]::Combine($directory, $name + '.lnk')
+    if ([IO.File]::Exists($path)) {
+        $link = $shell.CreateShortcut($path)
+        if ($link.TargetPath -eq $target -and $link.IconLocation -in @('', ',0')) {
+            $link.IconLocation = $icon
+            $link.Save()
+        }
+        return
+    }
+    $temporary = [IO.Path]::Combine($directory, [Guid]::NewGuid().ToString() + '.lnk')
     try {
         $link = $shell.CreateShortcut($temporary)
-        $link.TargetPath = $launcher
-        $link.WorkingDirectory = [IO.Path]::GetDirectoryName($launcher)
-        $link.Description = 'Start Universal Minimap for BeamNG.drive'
+        $link.TargetPath = $target
+        $link.WorkingDirectory = $folder
+        $link.Description = $description
+        $link.IconLocation = $icon
         $link.WindowStyle = 7
         $link.Save()
         try { [IO.File]::Move($temporary, $path) } catch {
@@ -39,7 +49,16 @@ if (-not [IO.File]::Exists($path)) {
         [IO.File]::Delete($temporary)
     }
 }
-[IO.File]::WriteAllText([IO.Path]::Combine([IO.Path]::GetDirectoryName($launcher), $env:UNIVERSAL_MINIMAP_SHORTCUT_MARKER), '')
+Set-MinimapShortcut $folder 'Universal Minimap' 'Start Universal Minimap.cmd' 'Start Universal Minimap for BeamNG.drive'
+Set-MinimapShortcut $folder 'Universal Minimap Offline Demo' 'Try Offline Demo.cmd' 'Try the offline minimap demo'
+Set-MinimapShortcut $folder 'Universal Minimap Installer' 'Install Universal Minimap.cmd' 'Run the Universal Minimap installer'
+$desktop = if ($env:UNIVERSAL_MINIMAP_DESKTOP) { $env:UNIVERSAL_MINIMAP_DESKTOP } else {
+    $shell.SpecialFolders.Item('Desktop')
+}
+if (-not [IO.Directory]::Exists($desktop)) { exit 1 }
+Set-MinimapShortcut $desktop 'Universal Minimap' 'Start Universal Minimap.cmd' 'Start Universal Minimap for BeamNG.drive'
+[IO.File]::WriteAllText([IO.Path]::Combine($folder, $env:UNIVERSAL_MINIMAP_SHORTCUT_MARKER),
+                       $env:UNIVERSAL_MINIMAP_SHORTCUT_VERSION)
 """
 
 
@@ -73,19 +92,23 @@ def background_process_options():
 
 
 def create_desktop_shortcut(folder, *, desktop=None):
-    """Ask Windows to create the first-launch shortcut without blocking startup."""
-    launcher = folder / "Start Universal Minimap.cmd"
+    """Install branded launcher shortcuts without blocking startup."""
     try:
-        if sys.platform != "win32" or (folder / SHORTCUT_MARKER).exists() or not launcher.is_file():
+        if (sys.platform != "win32" or not (folder / "Start Universal Minimap.cmd").is_file()
+                or not (folder / APP_ICON).is_file()):
+            return None
+        marker = folder / SHORTCUT_MARKER
+        if marker.is_file() and marker.read_text(encoding="ascii") == SHORTCUT_VERSION:
             return None
         shell = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-        environment = dict(os.environ, UNIVERSAL_MINIMAP_LAUNCHER=str(launcher),
+        environment = dict(os.environ, UNIVERSAL_MINIMAP_FOLDER=str(folder),
                            UNIVERSAL_MINIMAP_SHORTCUT_MARKER=SHORTCUT_MARKER,
+                           UNIVERSAL_MINIMAP_SHORTCUT_VERSION=SHORTCUT_VERSION,
                            UNIVERSAL_MINIMAP_DESKTOP=str(desktop) if desktop is not None else "")
         return subprocess.Popen([str(shell), "-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                 env=environment, **background_process_options())
-    except OSError:
+    except (OSError, UnicodeError):
         return None  # Starting the overlay still works when shortcut creation is unavailable.
 
 
@@ -154,7 +177,7 @@ def supervise(folder, arguments, initial_state=None):
         if initial_state is not None:
             session.write(initial_state)
         child = session.start(active, arguments)
-        reload_args = tuple(arg for arg in arguments if arg != "--replace-overlay")
+        reload_args = tuple(arg for arg in arguments if arg not in ("--replace-overlay", "--show-relay-setup"))
         pending = None
         while child.poll() is None:
             time.sleep(SCAN_SECONDS)

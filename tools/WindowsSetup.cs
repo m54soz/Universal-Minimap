@@ -46,9 +46,11 @@ internal static class WindowsSetup
     {
         string destination = Path.Combine(documents, "universal-minimap");
         int exitCode = 1;
+        string runtime = null;
         using (var form = new Form
         {
             Text = "Universal Minimap Setup",
+            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath),
             StartPosition = FormStartPosition.CenterScreen, ClientSize = new Size(450, 205),
             FormBorderStyle = FormBorderStyle.FixedDialog, MaximizeBox = false, BackColor = Background,
             ForeColor = Foreground, Font = new Font("Segoe UI", 10)
@@ -69,14 +71,18 @@ internal static class WindowsSetup
             button.FlatAppearance.BorderSize = 0;
             form.Controls.AddRange(new Control[] { heading, status, button });
             form.AcceptButton = button;
-            worker.DoWork += delegate { Install(documents, message => worker.ReportProgress(0, message)); };
+            worker.DoWork += delegate(object sender, DoWorkEventArgs e)
+            {
+                e.Result = Install(documents, message => worker.ReportProgress(0, message));
+            };
             worker.ProgressChanged += delegate(object sender, ProgressChangedEventArgs e) { status.Text = (string)e.UserState; };
             worker.RunWorkerCompleted += delegate(object sender, RunWorkerCompletedEventArgs e)
             {
                 bool success = e.Error == null;
                 exitCode = success ? 0 : 1;
+                runtime = success ? (string)e.Result : null;
                 status.Text = success ? "Installed in " + destination : "Setup could not finish. " + e.Error.Message;
-                button.Text = success ? "Start Universal Minimap" : "Close";
+                button.Text = success ? "Launch Universal Minimap" : "Close";
                 button.Enabled = true;
             };
             button.Click += delegate
@@ -85,10 +91,12 @@ internal static class WindowsSetup
                 {
                     try
                     {
-                        Process.Start(new ProcessStartInfo(Path.Combine(destination, "Start Universal Minimap.cmd"))
+                        string script = Path.Combine(destination, "live_reload.py");
+                        using (Process launched = Process.Start(new ProcessStartInfo(Path.Combine(runtime, "pythonw.exe"),
+                            "-E -s -B \"" + script + "\" --replace-overlay --show-relay-setup")
                         {
-                            WorkingDirectory = destination, UseShellExecute = true, WindowStyle = ProcessWindowStyle.Minimized
-                        });
+                            WorkingDirectory = destination, UseShellExecute = false, CreateNoWindow = true
+                        })) { }
                     }
                     catch (Win32Exception error) { status.Text = error.Message; return; }
                 }
@@ -101,7 +109,7 @@ internal static class WindowsSetup
         return exitCode;
     }
 
-    private static void Install(string documents, Action<string> report)
+    private static string Install(string documents, Action<string> report)
     {
         Directory.CreateDirectory(documents);
         string stage = Path.Combine(documents, ".umm-" + Guid.NewGuid().ToString("N").Substring(0, 12));
@@ -159,6 +167,7 @@ internal static class WindowsSetup
                 if (child.ExitCode != 0)
                     throw new InvalidOperationException(error.Trim().Length == 0 ? "The minimap installer returned an error." : error.Trim());
             }
+            return runtime;
         }
         finally
         {
