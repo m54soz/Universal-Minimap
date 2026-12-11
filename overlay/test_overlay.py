@@ -25,7 +25,7 @@ from app_updates import AppBuild, RELEASE_FILE, UpdateAsset, download_update, fi
 from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, MOTION_PACKET, MotionPortError,
                          MotionReceiver, Pose, decode_motion, load_level, read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
-from drift import ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, RoadGraph, Route, RouteStore, markers_for, move_waypoint, plan_route, read_route, route_start_pose
+from drift import ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, RoadGraph, Route, RouteStore, markers_for, move_waypoint, plan_route, read_route, route_start_pose
 from drift_arrows import ARROW_MODES, DRIFT_COLOR, ROUTE_COLORS, RoadArrows, marker_color
 from drift_editor import DriftEditor
 from install_overlay import INSTALL_FILES, copy_legacy_sync, documents_install, install
@@ -47,11 +47,76 @@ from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, dow
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
 from PIL import Image, ImageColor, ImageDraw
-from render import Layer, MapLayers, draw_map, terrain_layer
+from render import Layer, MapLayers, draw_backdrop, draw_map, draw_route, terrain_layer
 from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
+import ui_theme as theme
 
 
 class OverlayTests(unittest.TestCase):
+    def test_driving_frames_keep_one_job_and_discard_a_frame_after_the_view_changes(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.args = SimpleNamespace(demo=True)
+        overlay.orientation = "vehicle"
+        overlay.camera = overlay.camera_yaw = overlay.scene = overlay.roads = overlay.catalog = None
+        overlay.camera_available = overlay.camera_online_block = overlay.drift_guidance = False
+        overlay.arrow_status = None
+        overlay.motion_settings = None
+        overlay.drift = SimpleNamespace(allowed=False)
+        overlay.trail = ()
+        overlay.level = "fixture"
+        overlay.pose = Pose(0, 0, 0, 100, 0)
+        overlay.map_viewport = Mock(return_value=(None, 160))
+        overlay.frame_job = overlay.frame_key = overlay.hud_chrome = None
+        overlay.redraw = True
+        overlay.next_render = overlay.last_render = 0
+        overlay.draw_map = Mock()
+        overlay.root = object()
+        overlay.photo_type = Mock()
+        overlay.photos = overlay.back_photo = None
+        overlay.backdrop_limit, overlay.light_frames = 110_000, 0
+        overlay.canvas = Mock()
+        overlay.image, overlay.message = 9, 10
+        overlay.direction, overlay.title, overlay.dot, overlay.status = (Mock() for _ in range(4))
+        first, second, third = Future(), Future(), Future()
+        overlay.hud_worker = Mock()
+        overlay.hud_worker.submit.side_effect = (first, second, third)
+        overlay.render(350, 300, 1)
+        overlay.pose = Pose(12, 0, 0, 100, 0)
+        overlay.render(350, 300, 1.04)
+        self.assertEqual(overlay.hud_worker.submit.call_count, 1)
+
+        first.set_result(("first frame", 0.006))
+        overlay.render(350, 300, 1.05)
+        overlay.photo_type.assert_called_once_with("first frame", master=overlay.root)
+        self.assertIs(overlay.hud_worker.submit.call_args.args[3], overlay.pose)
+
+        second.set_result(("frame from old zoom", 0.006))
+        overlay.map_viewport.return_value = (None, 120)
+        overlay.render(350, 300, 1.10)
+        self.assertEqual(overlay.photo_type.call_count, 1)
+        self.assertEqual(overlay.hud_worker.submit.call_args.args[5], 120)
+
+    def test_driving_backdrop_caps_pixel_work_and_draws_marker_at_window_resolution(self):
+        pose = Pose(40, -12, 0, 90, 0)
+        with patch("render.draw_backdrop", wraps=draw_backdrop) as backdrop:
+            frame = draw_map((700, 500), pose, 0, 160, None, None, (), opaque=True, backdrop_limit=110_000)
+        internal = backdrop.call_args.args[0]
+        self.assertLess(internal[0] * internal[1], 111_000)
+        self.assertEqual(frame.size, (700, 500))
+        self.assertEqual(frame.getpixel((350, 245)), ImageColor.getrgb(theme.ACCENT))
+
+    def test_saved_line_projects_visible_chunks_once_across_multiple_legs(self):
+        points = tuple((i, 0, 0, 8) for i in range(1201))
+        route = Plan([], [Leg(list(points[:401]), 400, True, None), Leg(list(points[400:]), 800, True, None)],
+                     1200, line=points)
+        project = Mock(side_effect=lambda x, y: (x, y))
+        draw = Mock()
+        draw_route(draw, route, project, 350, 350, False, True, None, bounds=(500, -20, 560, 20))
+        self.assertEqual(project.call_count, 129)  # Two adjacent chunks overlap at one exact vertex.
+        self.assertEqual(draw.line.call_count, 2)  # One route stroke and its outline.
+        self.assertEqual(draw.line.call_args.args[0][0], (448, 0))
+        self.assertEqual(draw.line.call_args.args[0][-1], (576, 0))
+
     def test_large_preview_player_marker_tracks_the_displayed_map_and_hides_off_map(self):
         preview = MapPreview.__new__(MapPreview)
         preview.canvas = Mock()

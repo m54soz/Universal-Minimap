@@ -345,15 +345,38 @@ def visible_fraction(a, b, width, height):
     return left, right
 
 
-def draw_route(draw, route, project, width, height, drift_guide, saved, font, selected_waypoint=None):
+def draw_route(draw, route, project, width, height, drift_guide, saved, font, selected_waypoint=None, *, bounds=None,
+               compact=False):
     color = SAVED_COLOR if saved else ROAD_COLOR
+    # The detailed preview rounds every join. The driving view uses a thin,
+    # continuous stroke without Python-side arc drawing at each vertex.
+    joint = None if compact else "curve"
+    full_line = bool(route.line and route.legs) and (saved or all(leg.road for leg in route.legs))
+    if full_line:
+        lines = route.visible_lines(*bounds) if bounds and len(route.line) > 65 else (route.line,)
+        for line in lines:
+            projected = (project(*point[:2]) for point in line)
+            if compact:
+                point = next(projected)
+                on_screen = [point]
+                for point in projected:
+                    x, y = on_screen[-1]
+                    if (point[0] - x) ** 2 + (point[1] - y) ** 2 >= 1:
+                        on_screen.append(point)
+                if point != on_screen[-1]:
+                    on_screen.append(point)
+            else:
+                on_screen = list(projected)
+            draw.line(on_screen, fill="#102437", width=6, joint=joint)
+            draw.line(on_screen, fill=color, width=3, joint=joint)
     for leg in route.legs:
-        on_screen = [project(*p[:2]) for p in (route.line or leg.points)]
-        if saved or leg.road:
-            draw.line(on_screen, fill="#102437", width=6, joint="curve")
-            draw.line(on_screen, fill=color, width=3, joint="curve")
-        else:
+        if not full_line and (saved or leg.road):
+            on_screen = [project(*p[:2]) for p in leg.points]
+            draw.line(on_screen, fill="#102437", width=6, joint=joint)
+            draw.line(on_screen, fill=color, width=3, joint=joint)
+        elif not full_line:
             # Keep a coherent dash pattern as the route is zoomed or rotated.
+            on_screen = [project(*p[:2]) for p in leg.points]
             travel = 0.0
             for a, b in zip(on_screen, on_screen[1:]):
                 length = point_distance(a, b)
@@ -400,15 +423,8 @@ def vehicle_arrow(x, y, heading):
     return [(x + a * c - b * s, y + a * s + b * c) for a, b in ((0, -13), (9, 10), (0, 6), (-9, 10))]
 
 
-def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
-             saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False):
+def map_projection(size, x, y, scale, rotation):
     w, h = size
-    scale = min(w, h) / (zoom * 2)
-    map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
-    if pose is None and center is None:
-        return map_image
-    font = map_font()
-    x, y = center or (pose.x, pose.y)
     cosine, sine = math.cos(rotation) * scale, math.sin(rotation) * scale
     cx, cy = w / 2, h / 2
 
@@ -416,6 +432,14 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
         dx, dy = wx - x, wy - y
         return cx + dx * cosine - dy * sine, cy - dx * sine - dy * cosine
 
+    return at
+
+
+def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque):
+    w, h = size
+    scale = min(size) / (zoom * 2)
+    at = map_projection(size, x, y, scale, rotation)
+    map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
     draw = ImageDraw.Draw(map_image)
     spacing = 10 ** math.floor(math.log10(zoom / 2))
     radius = math.hypot(w, h) / (2 * scale)
@@ -442,6 +466,29 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
                 map_image.paste(patch, (0, 0), patch)
             else:
                 map_image.alpha_composite(patch)
+    return map_image
+
+
+def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
+             saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False,
+             backdrop_limit=None):
+    w, h = size
+    if pose is None and center is None:
+        return Image.new("RGB" if opaque else "RGBA", size, PAPER)
+    x, y = center or (pose.x, pose.y)
+    scale = min(size) / (zoom * 2)
+    at = map_projection(size, x, y, scale, rotation)
+    cx, cy = w / 2, h / 2
+    raster_size = size
+    if backdrop_limit is not None and w * h > backdrop_limit:
+        ratio = math.sqrt(backdrop_limit / (w * h))
+        # Keep the same world center and zoom when drawing a smaller backdrop.
+        raster_size = max(1, round(w * ratio)), max(1, round(h * ratio))
+    map_image = draw_backdrop(raster_size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
+    if raster_size != size:
+        map_image = map_image.resize(size, Image.Resampling.BILINEAR)
+    draw = ImageDraw.Draw(map_image)
+    font = map_font()
     for old, new in zip(trail, list(trail)[1:]):
         if not new[2]:
             draw.line((at(old[0], old[1]), at(new[0], new[1])), fill="#58a3aa", width=2)
@@ -461,7 +508,9 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
             draw.rounded_rectangle((tx, ty, tx + label_width, ty + 14), radius=2, fill=theme.SURFACE)
             draw.text((tx + 4, ty + 1), name, font=font, fill=theme.TEXT)
     if route:
-        draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint)
+        radius = (math.hypot(w, h) / 2 + 8) / scale
+        draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint,
+                   bounds=(x - radius, y - radius, x + radius, y + radius), compact=backdrop_limit is not None)
     if pose:
         px, py = at(pose.x, pose.y)
         arrow = vehicle_arrow(px, py, pose.heading - rotation)

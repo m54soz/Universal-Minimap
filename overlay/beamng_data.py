@@ -125,16 +125,19 @@ class MotionReceiver:
             raise
 
     def latest(self) -> Pose | None:
-        latest = None
+        packets = []
         for _ in range(128):
             try:
                 packet = self.socket.recv(1024)
             except BlockingIOError:
                 break
+            if len(packet) == MOTION_PACKET.size and packet.startswith(b"BNG1"):
+                packets.append(packet)
+        for packet in reversed(packets):
             pose = decode_motion(packet)
             if pose is not None:
-                latest = pose
-        return latest
+                return pose
+        return None
 
     def close(self):
         self.socket.close()

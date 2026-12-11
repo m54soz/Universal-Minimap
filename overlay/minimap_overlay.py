@@ -45,6 +45,9 @@ HEADER = theme.SURFACE
 TEXT = theme.TEXT
 SUBTLE = theme.MUTED
 APP_UPDATE_INTERVAL = 5 * 60
+DRIVING_BACKDROP_PIXELS = 110_000
+DRIVING_BACKDROP_MIN = 42_000
+DRIVING_FRAME_INTERVAL = 1 / 45
 
 
 def find_game():
@@ -162,6 +165,12 @@ def runtime_layers(api, level, existing):
     return scene
 
 
+def timed_hud_frame(draw_map, *args, **kwargs):
+    started = time.perf_counter()
+    image = draw_map(*args, **kwargs)
+    return image, time.perf_counter() - started
+
+
 def prepare_app_update(build, session):
     asset = find_update(build)
     if asset is None:
@@ -242,6 +251,7 @@ class Overlay:
         self.relay_joined = {}
         self.next_relay_check = 0.0
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map")
+        self.hud_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-frame")
         self.camera_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera")
         self.menu_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="menu") if self.camera else None
         self.arrow_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="road-arrows")
@@ -271,7 +281,7 @@ class Overlay:
             self.orientation = state["orientation"]
         self.trail = deque(maxlen=400)
         self.last_pose = self.last_log = self.last_camera = self.last_render = 0.0
-        self.render_interval = 0.016
+        self.next_render = 0.0
         self.last_camera_pose = 0.0
         self.last_settings_check = 0.0
         self.motion_settings = read_motion_settings(args.profile)
@@ -279,7 +289,10 @@ class Overlay:
         self.runtime_roads = False
         self.redraw = True
         self.frame_key = None
-        self.photos = None
+        self.frame_job = self.hud_chrome = None
+        self.photos = self.back_photo = None
+        self.backdrop_limit = DRIVING_BACKDROP_PIXELS
+        self.light_frames = 0
         self.start = time.monotonic()
         self.failure = ""
 
@@ -844,7 +857,7 @@ class Overlay:
         preview = self.map_preview
         live_preview = preview and preview.tracks_player and preview.keys.visible is not False
         delay = 16 if self.keys.visible is not False or live_preview else 50
-        remaining = self.last_render + self.render_interval - now
+        remaining = self.next_render - now
         if delay == 16 and not self.map_preview and 0 < remaining < 0.016:
             delay = max(8, math.ceil(remaining * 1000))
         self.tick_timer = self.root.after(delay, self.tick)
@@ -893,13 +906,8 @@ class Overlay:
                     self.drift.restore(editor)
                     self.pending_editor_state = None
             self.update_arrows(now)
-            if not self.map_preview and self.keys.visible is not False and now - self.last_render >= self.render_interval:
-                started = time.monotonic()
-                if self.render(width, height):
-                    self.last_render = started
-                    # Let inexpensive frames run at the telemetry rate. Limit the
-                    # renderer's share of the UI thread when the map is expensive.
-                    self.render_interval = min(0.030, max(0.016, 2.5 * (time.monotonic() - started)))
+            if not self.map_preview and self.keys.visible is not False:
+                self.render(width, height, now)
 
     def start_app_update(self):
         if self.app_build is None or self.update_worker is not None:
@@ -1034,7 +1042,11 @@ class Overlay:
 
         return self.arrow_worker.submit(self.camera.teleport_to_start, level, position, heading, still_allowed)
 
-    def render(self, width, height):
+    def render(self, width, height, now):
+        if self.frame_job is not None and not self.frame_job[1].done():
+            return
+        if self.frame_job is None and now < self.next_render:
+            return
         orientation = self.orientation
         if orientation == "camera" and self.camera is None and not self.args.demo:
             orientation = "vehicle"
@@ -1070,6 +1082,23 @@ class Overlay:
         camera_issue = self.camera.camera_issue if self.camera else ""
         pose = None if previewing else self.pose
         scale = min(width, height) / (zoom_range * 2)
+        drawing_route = None if backdrop_status == "Loading map around the route…" else route
+        scope = (self.level, id(self.scene), id(roads), width, height, orientation, center, zoom_range,
+                 id(drawing_route), self.drift_guidance, browsing, pose is not None)
+        if self.frame_job is not None:
+            previous, job = self.frame_job
+            self.frame_job = None
+            if previous == scope and not self.redraw:
+                try:
+                    result, elapsed = job.result()
+                except (ValueError, OSError, MemoryError):
+                    self.frame_key = None
+                    self.next_render = now + 0.25
+                    return
+                self.present_hud_frame(result, elapsed)
+                self.last_render = now
+        if now < self.next_render:
+            return
         # Key off displacement visible at the current zoom, rather than sensor jitter or Z alone.
         pose_key = (round(pose.x * scale * 2), round(pose.y * scale * 2), round(pose.speed * 2.236936),
                     round(math.remainder(pose.heading - rotation, math.tau) * 32)) if pose else None
@@ -1078,23 +1107,20 @@ class Overlay:
                self.motion_settings, width, height, zoom_range, center, id(route), browsing, self.drift_guidance,
                self.arrow_status, backdrop_status)
         if key == self.frame_key and not self.redraw:
-            return False
+            return
         self.frame_key, self.redraw = key, False
+        self.next_render = now + DRIVING_FRAME_INTERVAL
+        self.frame_job = scope, self.hud_worker.submit(
+            timed_hud_frame, self.draw_map, (width, height), pose, rotation, zoom_range, self.scene, roads,
+            () if previewing else tuple(self.trail), center=center, route=drawing_route,
+            drift_guide=self.drift_guidance and not browsing, saved_route=saved_route,
+            map_preview=previewing, opaque=True, backdrop_limit=self.backdrop_limit,
+        )
         camera_label = "CAMERA UP" if camera_linked else "CAMERA OFF" if self.camera_online_block else "CAMERA WAIT"
-        self.direction.configure(text={"camera": camera_label, "vehicle": "VEHICLE UP", "north": "NORTH UP"}[orientation])
-        self.dot.configure(fg=theme.ACCENT if self.pose else theme.DISABLED)
-        title = map_label(self.level, self.scene.level.name if self.scene else None)
-        self.title.configure(text=title or "Universal Minimap")
-        drawing_route = None if backdrop_status == "Loading map around the route…" else route
-        result = self.draw_map((width, height), pose, rotation, zoom_range, self.scene, roads,
-                               () if previewing else self.trail, center=center, route=drawing_route,
-                               drift_guide=self.drift_guidance and not browsing, saved_route=saved_route,
-                               map_preview=previewing)
-        self.photos = self.photo_type(result, master=self.root)
-        self.canvas.itemconfigure(self.image, image=self.photos)
-        self.canvas.coords(self.message, width / 2, height / 2)
+        direction = {"camera": camera_label, "vehicle": "VEHICLE UP", "north": "NORTH UP"}[orientation]
+        color = theme.ACCENT if self.pose else theme.DISABLED
+        title = map_label(self.level, self.scene.level.name if self.scene else None) or "Universal Minimap"
         message = "" if self.pose or previewing else self.motion_settings.waiting_message(self.args.udp_port)
-        self.canvas.itemconfigure(self.message, text=message)
         if self.args.demo:
             status = "Preview · simulated telemetry"
         elif browsing:
@@ -1125,8 +1151,35 @@ class Overlay:
             status = "Coordinates · no readable local map assets"
         else:
             status = f"Listening on 127.0.0.1:{self.args.udp_port}"
-        self.status.configure(text=status)
-        return True
+        chrome = (direction, color, title, message, status, width, height)
+        if chrome != self.hud_chrome:
+            self.direction.configure(text=direction)
+            self.dot.configure(fg=color)
+            self.title.configure(text=title)
+            self.canvas.itemconfigure(self.message, text=message)
+            self.status.configure(text=status)
+            self.canvas.coords(self.message, width / 2, height / 2)
+            self.hud_chrome = chrome
+
+    def present_hud_frame(self, image, elapsed):
+        # Tk can paste slowly into a displayed image. Reuse the offscreen buffer.
+        photo = self.back_photo
+        if photo is not None and (photo.width(), photo.height()) == image.size:
+            photo.paste(image)
+        else:
+            photo = self.photo_type(image, master=self.root)
+        self.canvas.itemconfigure(self.image, image=photo)
+        self.photos, self.back_photo = photo, self.photos
+        if elapsed > 0.013:
+            self.backdrop_limit = max(DRIVING_BACKDROP_MIN, int(self.backdrop_limit * 0.8))
+            self.light_frames = 0
+        elif elapsed < 0.008:
+            self.light_frames += 1
+            if self.light_frames >= 24:
+                self.backdrop_limit = min(DRIVING_BACKDROP_PIXELS, int(self.backdrop_limit * 1.15))
+                self.light_frames = 0
+        else:
+            self.light_frames = 0
 
     def capture(self):
         drafts = dict(self.off_map_drafts)
@@ -1162,6 +1215,7 @@ class Overlay:
         if self.receiver:
             self.receiver.close()
         self.worker.shutdown(wait=False, cancel_futures=True)
+        self.hud_worker.shutdown(wait=False, cancel_futures=True)
         self.camera_worker.shutdown(wait=False, cancel_futures=True)
         if self.menu_worker:
             self.menu_worker.shutdown(wait=False, cancel_futures=True)

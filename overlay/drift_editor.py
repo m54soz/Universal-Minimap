@@ -209,7 +209,7 @@ class DriftEditor:
             if self.draft is not None and allowed:
                 self.refresh(prefix=self.preview)
         if self.allowed and self.active in self.saved and self.plan is None:
-            self.replace_plan(plan_route(self.frozen_route(self.active), self.graph_for_scene()))
+            self.replace_plan(self.plan_saved(self.frozen_route(self.active)))
         if solo != self.start_visible:
             self.start_visible = solo
             if self.panel:
@@ -253,7 +253,7 @@ class DriftEditor:
         active = state.get("active")
         if isinstance(active, str) and active in self.saved:
             self.active = active
-            self.replace_plan(plan_route(self.frozen_route(active), self.graph_for_scene()))
+            self.replace_plan(self.plan_saved(self.frozen_route(active)))
         if state.get("suspended") is True:
             self.suspended_editor = {key: value for key, value in state.items() if key != "suspended"}
             return
@@ -283,6 +283,9 @@ class DriftEditor:
             level = self.scene.level if self.scene and not self.scene.preview_only else None
             self.graph = RoadGraph(level.roads, level.runtime_roads) if level else RoadGraph([])
         return self.graph
+
+    def plan_saved(self, route):
+        return plan_route(route, None if route.line else self.graph_for_scene())
 
     def set_off_map_scene(self, scene):
         self.scene, self.graph = scene, None
@@ -567,7 +570,7 @@ class DriftEditor:
             return
         self.saved = routes
         if self.active == name:
-            self.replace_plan(plan_route(restored, self.graph_for_scene()))
+            self.replace_plan(self.plan_saved(restored))
             self.view.refresh_route_preview(replace(restored, relay_origin=current.relay_origin), self.plan)
         drafted = not self.draft.same_version(current) or self.route_title.get().strip() != (current.title or "")
         if not drafted:
@@ -626,7 +629,7 @@ class DriftEditor:
         if not self.allowed or self.draft is None or self.show_button.cget("state") != "normal":
             return
         route = self.frozen_route(self.selected)
-        plan = plan_route(route, self.graph_for_scene())
+        plan = self.plan_saved(route)
         if not plan.legs:
             self.details.configure(text="This route has no visible path.")
             return
@@ -743,7 +746,7 @@ class DriftEditor:
             self.saved = saved
             if self.active in changed:
                 active = saved[self.active]
-                self.replace_plan(plan_route(active, self.graph_for_scene()))
+                self.replace_plan(self.plan_saved(active))
                 self.view.refresh_route_preview(active, self.plan)
             if refresh_draft:
                 self.edit(self.selected)
@@ -801,7 +804,7 @@ class DriftEditor:
         state = self.capture() if has_edits else None
         name = self.import_shared_route(level, route)
         if self.saved[name].geometry() != route.geometry():
-            plan = plan_route(self.saved[name], self.graph_for_scene())
+            plan = self.plan_saved(self.saved[name])
         if state is not None:
             self.suspended_editor = state
         self.activate(name, plan)

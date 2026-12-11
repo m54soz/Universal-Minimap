@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
+from functools import cached_property
 from hashlib import sha256
 import heapq
 from itertools import groupby
@@ -567,6 +568,27 @@ class Plan:
     line: tuple[Point, ...] = ()
     issue: str = ""
     vertices: tuple[int, ...] = ()
+
+    @cached_property
+    def line_sections(self):
+        sections = []
+        for start in range(0, len(self.line) - 1, 64):
+            stop = min(len(self.line), start + 65)
+            x, y, *_ = zip(*self.line[start:stop])
+            sections.append((start, stop, min(x), min(y), max(x), max(y)))
+        return sections
+
+    def visible_lines(self, left, bottom, right, top):
+        start = end = None
+        for first, last, west, south, east, north in self.line_sections:
+            if west <= right and east >= left and south <= top and north >= bottom:
+                start = first if start is None else start
+                end = last
+            elif start is not None:
+                yield self.line[start:end]
+                start = end = None
+        if start is not None:
+            yield self.line[start:end]
 
 
 def sample(points):
