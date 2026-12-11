@@ -10,7 +10,7 @@ This companion window displays your own vehicle's position while you play BeamNG
 
 The minimap saves its window size and position locally as you move or resize it, and restores them on launch. Each BeamNG profile has its own placement.
 
-The minimap checks GitHub at startup and every five minutes while it runs. Compatible app updates apply automatically with a brief reload. Your window position, size, zoom, orientation, active route and open route draft are restored. **Get new Setup** appears when a release changes the launcher, installer, or bundled runtime. The launcher also watches local Python changes and restores the previous version if an update cannot start.
+The minimap checks GitHub at startup and every five minutes while it runs. Click **Updates** in the footer to check immediately. Compatible app updates apply automatically with a brief reload. Your window position, size, zoom, orientation, active route and open route draft are restored. **Get new Setup** appears when a release changes the launcher, installer, or bundled runtime. The launcher also watches local Python changes and restores the previous version if an update cannot start.
 
 **[** and **]** zoom out and in. Hold **2** and scroll to zoom while BeamNG is in front. The overlay reads those controls without consuming them, so BeamNG's own bindings for the same inputs can also respond. The map buttons and scrolling directly over the overlay also zoom. The distance label at the lower left shows the ground distance covered by the scale bar at the current zoom.
 

@@ -218,7 +218,9 @@ class OverlayTests(unittest.TestCase):
                 overlay.app_build, overlay.update_session = build, session
                 overlay.update_worker = overlay.update_job = None
                 overlay.next_update_check = 0
-                overlay.setup_button = Mock()
+                overlay.manual_update_check = overlay.setup_required = False
+                overlay.update_feedback_until = 0
+                overlay.update_button = Mock()
                 with patch("minimap_overlay.find_update") as check, patch("minimap_overlay.download_update") as download:
                     if isinstance(release, Exception):
                         check.side_effect = release
@@ -233,7 +235,9 @@ class OverlayTests(unittest.TestCase):
                         download.assert_called_once_with(release, build, session.app_update)
                     else:
                         download.assert_not_called()
-                    self.assertEqual(overlay.setup_button.pack.called, expect_prompt)
+                    self.assertEqual(overlay.setup_required, expect_prompt)
+                    if expect_prompt:
+                        overlay.update_button.configure.assert_called_once_with(text="Get new Setup")
 
     def test_running_minimap_checks_again_and_skips_a_failed_build_until_the_next_release(self):
         build = AppBuild("a" * 64, 10)
@@ -245,7 +249,9 @@ class OverlayTests(unittest.TestCase):
             overlay.app_build, overlay.update_session = build, session
             overlay.update_worker = overlay.update_job = None
             overlay.next_update_check = 0
-            overlay.setup_button = Mock()
+            overlay.manual_update_check = overlay.setup_required = False
+            overlay.update_feedback_until = 0
+            overlay.update_button = Mock()
             with patch("minimap_overlay.time.monotonic", return_value=1), \
                     patch("minimap_overlay.find_update", side_effect=(None, update, update, newer)) as check, \
                     patch("minimap_overlay.download_update") as download:
@@ -264,9 +270,32 @@ class OverlayTests(unittest.TestCase):
                     self.assertEqual(check.call_count, 4)
                     self.assertEqual(download.call_args_list,
                                      [call(update, build, session.app_update), call(newer, build, session.app_update)])
-                    overlay.setup_button.pack.assert_not_called()
+                    self.assertFalse(overlay.setup_required)
                 finally:
                     overlay.update_worker.shutdown(wait=True)
+
+    def test_updates_button_checks_immediately_without_duplicating_an_in_progress_check(self):
+        with TemporaryDirectory() as directory:
+            overlay = Overlay.__new__(Overlay)
+            overlay.update_session = ReloadSession(directory)
+            overlay.app_build = AppBuild("a" * 64, 10)
+            overlay.update_job = None
+            overlay.update_worker = Mock()
+            overlay.update_worker.submit.return_value = future = Future()
+            overlay.update_button = Mock()
+            overlay.manual_update_check = overlay.setup_required = False
+            overlay.update_feedback_until = 0
+            overlay.next_update_check = 300
+            with patch("minimap_overlay.time.monotonic", return_value=20):
+                overlay.check_for_updates()
+                overlay.check_for_updates()
+            overlay.update_worker.submit.assert_called_once()
+            overlay.update_button.configure.assert_called_with(text="Checking…")
+            future.set_result(False)
+            overlay.refresh_app_update(21)
+            overlay.update_button.configure.assert_called_with(text="Up to date")
+            overlay.refresh_app_update(25)
+            overlay.update_button.configure.assert_called_with(text="Updates")
 
     def test_app_release_rejects_modified_packages_and_keeps_core_files_out(self):
         base = AppBuild("a" * 64, 1)

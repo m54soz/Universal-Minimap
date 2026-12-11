@@ -217,6 +217,8 @@ class Overlay:
             self.app_build = None
         self.update_job = self.update_worker = None
         self.next_update_check = 0.0
+        self.manual_update_check = self.setup_required = False
+        self.update_feedback_until = 0.0
         state = state or {}
         editor = state.get("editor")
         self.pending_editor_state = editor if isinstance(editor, dict) else None
@@ -333,8 +335,9 @@ class Overlay:
         resize = tk.Label(footer, text="◢", cursor="size_nw_se", fg=SUBTLE, bg=HEADER)
         resize.pack(side="right", padx=6)
         if self.app_build:
-            self.setup_button = self.button(footer, "Get new Setup", lambda: webbrowser.open(LATEST_RELEASE))
-            tooltip(self.setup_button, "This release changes core installation files. Download the new Windows installer from GitHub.")
+            self.update_button = self.button(footer, "Updates", self.check_for_updates)
+            self.update_button.pack(side="right", padx=3)
+            tooltip(self.update_button, "Check for updates now. If Get new Setup appears, open the new installer download.")
         tk.Frame(root, height=1, bg=theme.DIVIDER).pack(side="bottom", fill="x")
 
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
@@ -923,7 +926,26 @@ class Overlay:
             return
         self.refresh_app_update(now)
 
+    def check_for_updates(self):
+        if self.setup_required:
+            webbrowser.open(LATEST_RELEASE)
+            return
+        now = time.monotonic()
+        if self.update_session.app_update.is_file():
+            self.update_button.configure(text="Updating…")
+            self.update_feedback_until = now + 3
+            return
+        self.manual_update_check = True
+        self.update_feedback_until = 0.0
+        self.update_button.configure(text="Checking…")
+        if self.update_job is None:
+            self.next_update_check = now
+        self.refresh_app_update(now)
+
     def refresh_app_update(self, now):
+        if self.update_feedback_until and now >= self.update_feedback_until:
+            self.update_feedback_until = 0.0
+            self.update_button.configure(text="Get new Setup" if self.setup_required else "Updates")
         if self.update_job is not None:
             if not self.update_job.done():
                 return
@@ -931,12 +953,25 @@ class Overlay:
             try:
                 needs_setup = job.result()
             except (OSError, ValueError, HTTPException):
-                pass  # Leave the minimap running when GitHub is unavailable.
+                if self.manual_update_check:
+                    self.update_button.configure(text="Check failed")
+                    self.update_feedback_until = now + 3
             else:
+                self.setup_required = needs_setup
                 if needs_setup:
-                    self.setup_button.pack(side="right", padx=3)
+                    self.update_button.configure(text="Get new Setup")
+                    self.update_feedback_until = 0.0
+                elif self.manual_update_check:
+                    label = "Up to date"
+                    if self.update_session.app_update.is_file():
+                        label = "Updating…"
+                    elif self.update_session.update_error.is_file():
+                        label = "Update failed"
+                    self.update_button.configure(text=label)
+                    self.update_feedback_until = now + 3
                 else:
-                    self.setup_button.pack_forget()
+                    self.update_button.configure(text="Updates")
+            self.manual_update_check = False
         if now >= self.next_update_check:
             self.next_update_check = now + APP_UPDATE_INTERVAL
             if not self.update_session.app_update.is_file():
