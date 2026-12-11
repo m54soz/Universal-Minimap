@@ -30,7 +30,7 @@ from drift_arrows import ARROW_MODES, DRIFT_COLOR, ROUTE_COLORS, RoadArrows, mar
 from drift_editor import DriftEditor
 from install_overlay import INSTALL_FILES, copy_legacy_sync, documents_install, install
 from live_reload import ReloadSession, background_process_options, read_saved_state
-from map_cache import encode_portable, map_fingerprint, write_bytes
+from map_cache import encode_portable, map_fingerprint, read_cache, write_bytes
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
 from map_preview import PreviewRoadCache, draw_preview, fitted_view
 from minimap_overlay import (Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
@@ -46,12 +46,51 @@ from relay_sync import RelaySync
 from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, download_map_cache, read_linked_account,
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
-from PIL import ImageColor, ImageDraw
-from render import MapLayers, draw_map, terrain_layer
+from PIL import Image, ImageColor, ImageDraw
+from render import Layer, MapLayers, draw_map, terrain_layer
 from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
 
 
 class OverlayTests(unittest.TestCase):
+    def test_rotated_map_layer_preserves_filtered_pixels_without_recaching_the_source(self):
+        image = Image.new("RGBA", (12, 12))
+        ImageDraw.Draw(image).rectangle((2, 3, 9, 11), fill=(119, 169, 188, 177))
+        layer = Layer(image, -6, 6, 1)
+        size = (8, 8)
+        angle = 0.4
+        c, s = math.cos(angle), math.sin(angle)
+        expected = image.transform(size, Image.Transform.AFFINE,
+                                   (c, -s, 6 - 4 * c + 4 * s, s, c, 6 - 4 * s - 4 * c),
+                                   Image.Resampling.BILINEAR)
+        self.assertEqual(layer.image.mode, "RGBa")
+        self.assertEqual(layer.project(size, 0, 0, 1, angle).tobytes(), expected.tobytes())
+
+    def test_driving_raster_projects_terrain_only_once_and_falls_back_outside_its_tile(self):
+        sample = ((-300, -300, 300, 300), 13, [20] * (13 * 13), None)
+        data = LevelData("Fixture", [([[-10, 0, 0, 6], [10, 0, 0, 6]], 1)], [], [sample])
+        scene = MapLayers(data)
+        size, zoom = (160, 160), 80
+        raster = scene.roads(0, 0, 1, math.hypot(*size) / 2, include_terrain=True)
+        self.assertTrue(raster.includes_terrain)
+        terrain = scene.terrain[0]
+        with patch.object(terrain, "project", wraps=terrain.project) as draw_terrain:
+            draw_map(size, Pose(0, 0, 0, 30, 0.5), 0.5, zoom, scene, raster, ())
+            draw_terrain.assert_not_called()
+            draw_map(size, Pose(250, 0, 0, 30, 0.5), 0.5, zoom, scene, raster, ())
+            draw_terrain.assert_called_once()
+
+    def test_map_cache_reads_in_chunks_and_rejects_oversized_data(self):
+        obj = {"name": "Fixture", "roads": [[[], 1]], "points": [], "terrain": [], "runtime_roads": False}
+        payload = json.dumps({"signature": "fixture", "data": obj}).encode()
+        with patch("map_cache.gzip.open") as open_cache:
+            source = open_cache.return_value.__enter__.return_value
+            source.read1.side_effect = BytesIO(payload).read
+            self.assertEqual(read_cache(Path("unused"), "fixture"), obj)
+            self.assertTrue(all(args[0][0] <= 64 * 1024 for args in source.read1.call_args_list))
+            source.read1.side_effect = BytesIO(payload).read
+            with patch("map_cache.MAX_BYTES", len(payload) - 1):
+                self.assertIsNone(read_cache(Path("unused"), "fixture"))
+
     def test_startup_automatically_stages_app_updates_and_only_prompts_for_setup(self):
         build = AppBuild("a" * 64, 10)
         scenarios = (

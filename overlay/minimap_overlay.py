@@ -255,6 +255,7 @@ class Overlay:
             self.orientation = state["orientation"]
         self.trail = deque(maxlen=400)
         self.last_pose = self.last_log = self.last_camera = self.last_render = 0.0
+        self.render_interval = 0.016
         self.last_camera_pose = 0.0
         self.last_settings_check = 0.0
         self.motion_settings = read_motion_settings(args.profile)
@@ -782,7 +783,7 @@ class Overlay:
                     self.scene = job.result()
                     self.roads = None
                     self.runtime_roads = self.scene.level.runtime_roads
-                except (OSError, ValueError) as exc:
+                except (OSError, ValueError, MemoryError) as exc:
                     self.failure = f"Could not read level assets ({type(exc).__name__})"
                 self.invalidate()
         if self.graph_job and self.graph_job[1].done():
@@ -817,11 +818,16 @@ class Overlay:
                 and max(abs(self.roads.x - x), abs(self.roads.y - y)) < self.roads.allowed_movement
                 and self.roads.contains(x, y, radius)):
             return
-        self.road_job = self.scene, self.worker.submit(self.scene.roads, x, y, scale, radius)
+        self.road_job = self.scene, self.worker.submit(self.scene.roads, x, y, scale, radius,
+                                                       include_terrain=True)
 
     def tick(self):
-        self.tick_timer = self.root.after(50 if self.keys.visible is False else 16, self.tick)
         now = time.monotonic()
+        delay = 50 if self.keys.visible is False else 16
+        remaining = self.last_render + self.render_interval - now
+        if delay == 16 and not self.map_preview and 0 < remaining < 0.016:
+            delay = max(8, math.ceil(remaining * 1000))
+        self.tick_timer = self.root.after(delay, self.tick)
         level = self.args.level or self.log.level
         if self.args.demo and not level:
             level = "jungle_rock_island"
@@ -867,9 +873,13 @@ class Overlay:
                     self.drift.restore(editor)
                     self.pending_editor_state = None
             self.update_arrows(now)
-            if not self.map_preview and self.keys.visible is not False and now - self.last_render >= 0.028:
-                self.render(width, height)
-                self.last_render = now
+            if not self.map_preview and self.keys.visible is not False and now - self.last_render >= self.render_interval:
+                started = time.monotonic()
+                if self.render(width, height):
+                    self.last_render = started
+                    # Let inexpensive frames run at the telemetry rate. Limit the
+                    # renderer's share of the UI thread when the map is expensive.
+                    self.render_interval = min(0.030, max(0.016, 2.5 * (time.monotonic() - started)))
 
     def start_app_update(self):
         if self.app_build is None:
@@ -930,6 +940,9 @@ class Overlay:
                     self.reload_assets()
             except OSError:
                 result = None
+            except MemoryError:
+                result = None
+                self.next_relay_check = now + 30.0
             self.drift.relay_status(result)
             if self.map_preview and self.map_preview.external_map and self.map_preview.editor:
                 self.map_preview.editor.relay_status(result)
@@ -1035,7 +1048,7 @@ class Overlay:
                self.motion_settings, width, height, zoom_range, center, id(route), browsing, self.drift_guidance,
                self.arrow_status, backdrop_status)
         if key == self.frame_key and not self.redraw:
-            return
+            return False
         self.frame_key, self.redraw = key, False
         camera_label = "CAMERA UP" if camera_linked else "CAMERA OFF" if self.camera_online_block else "CAMERA WAIT"
         self.direction.configure(text={"camera": camera_label, "vehicle": "VEHICLE UP", "north": "NORTH UP"}[orientation])
@@ -1083,6 +1096,7 @@ class Overlay:
         else:
             status = f"Listening on 127.0.0.1:{self.args.udp_port}"
         self.status.configure(text=status)
+        return True
 
     def capture(self):
         drafts = dict(self.off_map_drafts)

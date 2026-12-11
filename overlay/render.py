@@ -42,6 +42,12 @@ class Layer:
     top: float
     pixels_per_metre: float
 
+    def __post_init__(self):
+        # Pillow otherwise converts the entire source layer on each filtered
+        # resize or rotation. Keep it premultiplied and convert only the viewport.
+        if self.image.mode == "RGBA":
+            self.image = self.image.convert("RGBa")
+
     @cached_property
     def coverage(self):
         bounds = self.image.getbbox()
@@ -65,7 +71,7 @@ class Layer:
         offset_y = (self.top - y) * self.pixels_per_metre - sine * w / 2 - cosine * h / 2
         return self.image.transform(size, Image.Transform.AFFINE,
                                     (cosine, -sine, offset_x, sine, cosine, offset_y),
-                                    Image.Resampling.BILINEAR)
+                                    Image.Resampling.BILINEAR).convert("RGBA")
 
     def paint_north_up(self, target, x, y, scale):
         # Resize just the visible part of a world-aligned layer. The generic
@@ -77,6 +83,7 @@ class Layer:
         if visible is None:
             return
         patch, position = visible
+        patch = patch.convert("RGBA")
         if target.mode == "RGB":
             target.paste(patch, position, patch)
         else:
@@ -194,6 +201,7 @@ class RoadRaster:
     scale: float
     draw_radius: float
     allowed_movement: float
+    includes_terrain: bool = False
 
     def contains(self, x, y, radius):
         return max(abs(self.x - x), abs(self.y - y)) + radius <= self.draw_radius
@@ -228,7 +236,7 @@ class MapLayers:
                     for iy in range(y1, y2 + 1):
                         self.cells.setdefault((ix, iy), []).append(i)
 
-    def roads(self, x, y, scale, radius):
+    def roads(self, x, y, scale, radius, *, include_terrain=False):
         # Reuse this north-up image as the vehicle moves and the camera orbits.
         movement = max(60, radius * 0.28)
         extent = radius + movement + 12
@@ -274,9 +282,18 @@ class MapLayers:
         # can then use the cheaper bilinear transform on each displayed frame.
         display_side = min(side, max(4, math.ceil(3.5 * extent * scale)))
         if display_side < side:
-            image = image.resize((display_side, display_side), Image.Resampling.LANCZOS)
+            image = image.convert("RGBa").resize((display_side, display_side), Image.Resampling.LANCZOS)
             density = display_side / (2 * extent)
-        return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement)
+        includes_terrain = bool(include_terrain and self.terrain)
+        if includes_terrain:
+            # Driving reuses this tile across many frames. Project roads and
+            # terrain together so a turning minimap needs only one transform.
+            ground = Image.new("RGBA", image.size)
+            for terrain in self.terrain:
+                terrain.paint_north_up(ground, x, y, density)
+            ground.alpha_composite(image.convert("RGBA"))
+            image = ground
+        return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement, includes_terrain)
 
 
 def visible_fraction(a, b, width, height):
@@ -369,8 +386,9 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
     for yi in range(math.floor((y - radius) / spacing), math.ceil((y + radius) / spacing)):
         wy = yi * spacing
         draw.line((at(x - radius, wy), at(x + radius, wy)), fill="#1e2e3c")
-    layers = list(scene.terrain) if scene is not None else []
-    if roads and roads.contains(x, y, radius):
+    cached_view = roads and roads.contains(x, y, radius)
+    layers = list(scene.terrain) if scene is not None and not (cached_view and roads.includes_terrain) else []
+    if cached_view:
         layers.append(roads.layer)
     for layer in layers:
         if not rotation:

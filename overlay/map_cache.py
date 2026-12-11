@@ -154,8 +154,15 @@ def cache_key(folder, level, archive):
 
 def read_cache(path, signature):
     try:
+        raw = bytearray()
         with gzip.open(path, "rb") as source:
-            raw = source.read(MAX_BYTES + 1)
+            # Reading the whole limit at once can reserve tens of MiB even
+            # for a small cache while BeamNG is using most of the available RAM.
+            while len(raw) <= MAX_BYTES:
+                block = source.read1(min(64 * 1024, MAX_BYTES + 1 - len(raw)))
+                if not block:
+                    break
+                raw.extend(block)
         if len(raw) > MAX_BYTES:
             return None
         item = json.loads(raw)
