@@ -65,7 +65,7 @@ internal static class WindowsSetup
             var status = new Label { Location = new Point(25, 67), Size = new Size(400, 70) };
             var button = new Button
             {
-                Text = "Close", Enabled = false, Location = new Point(247, 151), Size = new Size(178, 34),
+                Text = "Close", Enabled = false, Location = new Point(197, 151), Size = new Size(228, 34),
                 BackColor = Accent, ForeColor = Background, FlatStyle = FlatStyle.Flat
             };
             button.FlatAppearance.BorderSize = 0;
@@ -81,7 +81,7 @@ internal static class WindowsSetup
                 bool success = e.Error == null;
                 exitCode = success ? 0 : 1;
                 runtime = success ? (string)e.Result : null;
-                status.Text = success ? "Installed in " + destination : "Setup could not finish. " + e.Error.Message;
+                status.Text = success ? "Installed in Documents\\universal-minimap." : "Setup could not finish. " + e.Error.Message;
                 button.Text = success ? "Launch Universal Minimap" : "Close";
                 button.Enabled = true;
             };
