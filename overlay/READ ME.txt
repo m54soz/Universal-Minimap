@@ -1,0 +1,32 @@
+UNIVERSAL MINIMAP FOR WINDOWS x64
+
+INSTALLATION
+1. Double-click Universal-Minimap-Setup.exe.
+2. Setup installs into %USERPROFILE%\Documents\universal-minimap. Click
+   Start Universal Minimap when it finishes. To update later, run the new setup.
+
+FIRST STARTUP
+1. The first launch creates a desktop shortcut named Universal Minimap. Use
+   it for future launches. The installed folder also has Start Universal Minimap.cmd.
+2. Choose Use offline mode for local maps and routes. For sharing, click Link
+   Relay account, sign in, and approve the matching code in your browser. Set
+   your nickname on Relay if prompted, then click Fetch upload key in the
+   minimap. Use the Relay button to switch modes later.
+
+BEAMNG SETTINGS
+1. In Options > Other > Protocols, enable MotionSim UDP protocol. Use address
+   127.0.0.1, port 4444, and 60 Hz if the update rate is shown.
+2. Set the display mode to Borderless or Windowed.
+3. Optional for single-player Camera Up, road arrows, and Go to start. Turn on
+   Enable MCP server in Options > Other > Advanced.
+
+FIRST USE
+1. Load a map, enter a vehicle, and resume driving. If the minimap is hidden,
+   bring BeamNG to the front and close its Escape menu.
+2. Drag the title bar to move the minimap or its bottom-right corner to resize
+   it. Press [ to zoom out and ] to zoom in, or hold 2 and scroll.
+3. Click Preview for a larger map. Click Drift Route to name a route, place
+   waypoints at bends and along your chosen branch, and click Save. With Relay
+   online, use Find routes to browse shared routes for the current map.
+
+See README.md for troubleshooting and the full feature guide.

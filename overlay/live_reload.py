@@ -1,0 +1,246 @@
+"""Apply updates to the local overlay files and carry the running session forward."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+
+RELOAD_EXIT = 75
+SCAN_SECONDS = 0.5
+BOOT_SECONDS = 10
+SHORTCUT_MARKER = ".desktop-shortcut-created"
+
+SHORTCUT_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+$launcher = $env:UNIVERSAL_MINIMAP_LAUNCHER
+$shell = New-Object -ComObject WScript.Shell
+$desktop = if ($env:UNIVERSAL_MINIMAP_DESKTOP) { $env:UNIVERSAL_MINIMAP_DESKTOP } else {
+    $shell.SpecialFolders.Item('Desktop')
+}
+if (-not [IO.Directory]::Exists($desktop)) { exit 1 }
+$path = [IO.Path]::Combine($desktop, 'Universal Minimap.lnk')
+if (-not [IO.File]::Exists($path)) {
+    $temporary = [IO.Path]::Combine($desktop, [Guid]::NewGuid().ToString() + '.lnk')
+    try {
+        $link = $shell.CreateShortcut($temporary)
+        $link.TargetPath = $launcher
+        $link.WorkingDirectory = [IO.Path]::GetDirectoryName($launcher)
+        $link.Description = 'Start Universal Minimap for BeamNG.drive'
+        $link.WindowStyle = 7
+        $link.Save()
+        try { [IO.File]::Move($temporary, $path) } catch {
+            if (-not [IO.File]::Exists($path)) { throw }
+        }
+    } finally {
+        [IO.File]::Delete($temporary)
+    }
+}
+[IO.File]::WriteAllText([IO.Path]::Combine([IO.Path]::GetDirectoryName($launcher), $env:UNIVERSAL_MINIMAP_SHORTCUT_MARKER), '')
+"""
+
+
+def read_sources(folder):
+    return {path.name: path.read_bytes() for path in sorted(folder.glob("*.py"))
+            if not path.name.startswith("test_")}
+
+
+def stage(sources, workspace):
+    for name, contents in sources.items():
+        compile(contents, name, "exec")
+    if "minimap_overlay.py" not in sources:
+        raise ValueError("The minimap entry point is missing.")
+    snapshot = TemporaryDirectory(dir=workspace)
+    try:
+        for name, contents in sources.items():
+            (Path(snapshot.name) / name).write_bytes(contents)
+        return snapshot
+    except OSError:
+        snapshot.cleanup()
+        raise
+
+
+def background_process_options():
+    if sys.platform != "win32":
+        return {}
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = subprocess.SW_HIDE
+    return {"startupinfo": startup, "creationflags": subprocess.CREATE_NO_WINDOW}
+
+
+def create_desktop_shortcut(folder, *, desktop=None):
+    """Ask Windows to create the first-launch shortcut without blocking startup."""
+    launcher = folder / "Start Universal Minimap.cmd"
+    try:
+        if sys.platform != "win32" or (folder / SHORTCUT_MARKER).exists() or not launcher.is_file():
+            return None
+        shell = Path(os.environ.get("SystemRoot", "C:/Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        environment = dict(os.environ, UNIVERSAL_MINIMAP_LAUNCHER=str(launcher),
+                           UNIVERSAL_MINIMAP_SHORTCUT_MARKER=SHORTCUT_MARKER,
+                           UNIVERSAL_MINIMAP_DESKTOP=str(desktop) if desktop is not None else "")
+        return subprocess.Popen([str(shell), "-NoProfile", "-NonInteractive", "-Command", SHORTCUT_SCRIPT],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                env=environment, **background_process_options())
+    except OSError:
+        return None  # Starting the overlay still works when shortcut creation is unavailable.
+
+
+def validate(snapshot):
+    check = subprocess.run(
+        [sys.executable, "-B", "-c", "import minimap_overlay, render; from PIL import ImageTk"],
+        cwd=snapshot.name, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=BOOT_SECONDS,
+        **background_process_options(),
+    )
+    if check.returncode:
+        raise ValueError(check.stderr.decode("utf-8", errors="replace").strip() or "Import check failed.")
+
+
+class ReloadSession:
+    """Files shared only by this launcher and its current overlay process."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.request = self.directory / "reload"
+        self.ready = self.directory / "ready"
+        self.state = self.directory / "state.json"
+        self.snapshot_request = self.directory / "capture-session"
+        self.snapshot = self.directory / "captured-session.json"
+
+    def read(self):
+        try:
+            return read_saved_state(self.state)
+        except (OSError, ValueError):
+            return {}
+
+    def write(self, state, *, snapshot=False):
+        target = self.snapshot if snapshot else self.state
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, allow_nan=False), encoding="utf-8")
+        temporary.replace(target)
+
+    def start(self, snapshot, arguments):
+        self.ready.unlink(missing_ok=True)
+        script = Path(snapshot.name) / "minimap_overlay.py"
+        return subprocess.Popen([sys.executable, "-B", str(script), *arguments,
+                                 "--reload-session", str(self.directory)], **background_process_options())
+
+    def ready_within(self, child):
+        deadline = time.monotonic() + BOOT_SECONDS
+        while child.poll() is None and time.monotonic() < deadline:
+            if self.ready.exists():
+                return True
+            time.sleep(0.1)
+        return False
+
+
+def read_saved_state(path):
+    with path.open("rb") as stream:
+        value = json.loads(stream.read(4 * 1024 * 1024 + 1))
+    if not isinstance(value, dict):
+        raise ValueError("Invalid saved minimap session.")
+    return value
+
+
+def supervise(folder, arguments, initial_state=None):
+    arguments = ("--install-folder", str(folder), *arguments)
+    with TemporaryDirectory(prefix="beamng-minimap-") as workspace:
+        session = ReloadSession(workspace)
+        observed = read_sources(folder)
+        active = stage(observed, workspace)
+        if initial_state is not None:
+            session.write(initial_state)
+        child = session.start(active, arguments)
+        reload_args = tuple(arg for arg in arguments if arg != "--replace-overlay")
+        pending = None
+        while child.poll() is None:
+            time.sleep(SCAN_SECONDS)
+            try:
+                sources = read_sources(folder)
+            except OSError:
+                continue  # An editor or extractor may have a source file locked.
+            if sources == observed:
+                pending = None
+                continue
+            if sources != pending:
+                pending = sources
+                continue
+
+            observed, pending = sources, None
+            candidate = None
+            try:
+                candidate = stage(sources, workspace)
+                validate(candidate)
+            except (OSError, SyntaxError, ValueError, subprocess.TimeoutExpired) as exc:
+                if candidate:
+                    candidate.cleanup()
+                print(f"Minimap update skipped: {exc}", file=sys.stderr)
+                continue
+
+            session.request.touch()
+            try:
+                exit_code = child.wait(timeout=BOOT_SECONDS)
+            except subprocess.TimeoutExpired:
+                try:
+                    session.request.unlink()
+                except FileNotFoundError:
+                    # The overlay already accepted the request and is releasing its resources.
+                    exit_code = child.wait()
+                else:
+                    candidate.cleanup()
+                    continue
+            session.request.unlink(missing_ok=True)
+            if exit_code != RELOAD_EXIT:
+                candidate.cleanup()
+                break
+
+            child = session.start(candidate, reload_args)
+            if session.ready_within(child):
+                active.cleanup()
+                active = candidate
+            else:
+                if child.poll() is None:
+                    child.terminate()
+                    child.wait()
+                candidate.cleanup()
+                print("Minimap update could not start. Restoring the previous version.", file=sys.stderr)
+                child = session.start(active, reload_args)
+                if not session.ready_within(child):
+                    if child.poll() is None:
+                        child.terminate()
+                        child.wait()
+                    break
+            session.state.unlink(missing_ok=True)
+        active.cleanup()
+        return child.wait()
+
+
+def main():
+    folder = Path(__file__).resolve().parent
+    arguments = sys.argv[1:]
+    if any(arg in ("--check", "--help", "-h", "--import-map-cache", "--archive-installed-maps", "--link-relay") or arg.startswith("--import-map-cache=")
+           for arg in arguments):
+        return subprocess.call([sys.executable, str(folder / "minimap_overlay.py"), *arguments])
+    try:
+        initial_state = None
+        if "--restore-session" in arguments:
+            index = arguments.index("--restore-session")
+            if index + 1 == len(arguments):
+                raise ValueError("--restore-session needs a saved minimap session file.")
+            initial_state = read_saved_state(Path(arguments[index + 1]))
+            del arguments[index:index + 2]
+        if "--demo" not in arguments:
+            create_desktop_shortcut(folder)
+        return supervise(folder, arguments, initial_state)
+    except (OSError, SyntaxError, ValueError) as exc:
+        # The launcher uses pythonw, so the initial error needs a visible surface.
+        from tkinter import messagebox
+        messagebox.showerror("Universal Minimap Overlay", str(exc))
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

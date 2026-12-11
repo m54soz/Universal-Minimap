@@ -1,0 +1,7 @@
+{
+  "bindings": [
+    {"control": "[", "action": "universalMinimap_zoomOut"},
+    {"control": "]", "action": "universalMinimap_zoomIn"},
+    {"control": "2", "action": "universalMinimap_zoomModifier"}
+  ]
+}

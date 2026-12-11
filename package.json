@@ -1,0 +1,7 @@
+{
+  "name": "beamng-universal-minimap",
+  "version": "1.2.0",
+  "private": true,
+  "description": "Standalone map-independent BeamNG UI app",
+  "scripts": {"test": "node --test tests/*.test.js", "build": "python tools/build_mod.py"}
+}

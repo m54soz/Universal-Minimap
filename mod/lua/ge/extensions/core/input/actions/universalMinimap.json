@@ -1,0 +1,40 @@
+{
+  "universalMinimap_zoomOut": {
+    "cat": "general",
+    "order": 910,
+    "ctx": "tlua",
+    "actionMap": "UniversalMinimapControls",
+    "onDown": "if extensions.universalMinimap and extensions.universalMinimap.zoom then extensions.universalMinimap.zoom(-1) end",
+    "title": "Universal Minimap: zoom out",
+    "desc": "Show a wider area of the active minimap. Default: ["
+  },
+  "universalMinimap_zoomIn": {
+    "cat": "general",
+    "order": 911,
+    "ctx": "tlua",
+    "actionMap": "UniversalMinimapControls",
+    "onDown": "if extensions.universalMinimap and extensions.universalMinimap.zoom then extensions.universalMinimap.zoom(1) end",
+    "title": "Universal Minimap: zoom in",
+    "desc": "Show a closer view of the active minimap. Default: ]"
+  },
+  "universalMinimap_zoomModifier": {
+    "cat": "general",
+    "order": 912,
+    "ctx": "tlua",
+    "actionMap": "UniversalMinimapControls",
+    "onDown": "if extensions.universalMinimap and extensions.universalMinimap.setZoomModifier then extensions.universalMinimap.setZoomModifier(true) end",
+    "onUp": "if extensions.universalMinimap and extensions.universalMinimap.setZoomModifier then extensions.universalMinimap.setZoomModifier(false) end",
+    "title": "Universal Minimap: hold to zoom with mouse wheel",
+    "desc": "Hold 2 and scroll up to zoom in, or down to zoom out. While this minimap is active, 2 is reserved for this modifier instead of the camera-slot shortcut."
+  },
+  "universalMinimap_zoomWheel": {
+    "cat": "general",
+    "order": 913,
+    "ctx": "tlua",
+    "actionMap": "UniversalMinimapWheel",
+    "isCentered": true,
+    "onChange": "if extensions.universalMinimap and extensions.universalMinimap.zoomWheel then extensions.universalMinimap.zoomWheel(VALUE) end",
+    "title": "Universal Minimap: modified mouse-wheel zoom",
+    "desc": "This wheel binding is active only while the minimap zoom modifier is held. Ordinary scrolling keeps its normal game behavior."
+  }
+}

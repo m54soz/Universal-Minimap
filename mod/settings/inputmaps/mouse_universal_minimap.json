@@ -1,0 +1,5 @@
+{
+  "bindings": [
+    {"control": "zaxis", "action": "universalMinimap_zoomWheel", "filterType": 0}
+  ]
+}

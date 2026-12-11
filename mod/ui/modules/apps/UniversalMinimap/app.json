@@ -1,0 +1,11 @@
+{
+  "name": "Universal Minimap",
+  "author": "Diesel & Codex",
+  "version": "1.2.0",
+  "description": "Detailed roads, terrain, GPS and single-player drift routes with a suggested line and road arrows.",
+  "directive": "universalMinimap",
+  "domElement": "<universal-minimap></universal-minimap>",
+  "types": ["ui.apps.categories.navigation"],
+  "css": {"width": "340px", "height": "340px", "bottom": "30px", "left": "30px"},
+  "preserveAspectRatio": true
+}

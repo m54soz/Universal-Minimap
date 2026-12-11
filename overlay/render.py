@@ -1,0 +1,430 @@
+"""Cached, world-aligned layers for the native desktop minimap canvas."""
+
+from dataclasses import dataclass
+from functools import cached_property
+import math
+from threading import local
+
+from PIL import Image, ImageColor, ImageDraw, ImageFilter, ImageFont
+from drift import GUIDE_COLOR, ROAD_COLOR, SAVED_COLOR, distance as point_distance
+import ui_theme as theme
+
+
+PAPER = theme.MAP_BG
+ROAD_EDGE = ImageColor.getcolor(theme.BG, "RGBA")
+PAVED_ROAD = (166, 184, 187, 255)
+DIRT_ROAD = (176, 155, 118, 255)
+TRAIL_ROAD = (132, 117, 97, 255)
+_fonts = local()
+
+
+def map_font():
+    if not hasattr(_fonts, "font"):
+        _fonts.font = ImageFont.load_default(size=10)
+    return _fonts.font
+
+
+def resize_visible(image, size, left, top, ratio, resampling):
+    x0, y0 = max(0, math.ceil(left)), max(0, math.ceil(top))
+    x1 = min(size[0], math.floor(left + image.width * ratio))
+    y1 = min(size[1], math.floor(top + image.height * ratio))
+    if x1 <= x0 or y1 <= y0:
+        return None
+    box = (max(0, (x0 - left) / ratio), max(0, (y0 - top) / ratio),
+           min(image.width, (x1 - left) / ratio), min(image.height, (y1 - top) / ratio))
+    return image.resize((x1 - x0, y1 - y0), resampling, box=box), (x0, y0)
+
+
+@dataclass
+class Layer:
+    image: Image.Image
+    left: float
+    top: float
+    pixels_per_metre: float
+
+    @cached_property
+    def coverage(self):
+        bounds = self.image.getbbox()
+        if bounds is None:
+            return None
+        left, top, right, bottom = bounds
+        return (self.left + left / self.pixels_per_metre, self.top - bottom / self.pixels_per_metre,
+                self.left + right / self.pixels_per_metre, self.top - top / self.pixels_per_metre)
+
+    def covers_view(self, x, y, width, height):
+        if self.coverage is None:
+            return False
+        left, bottom, right, top = self.coverage
+        return left <= x + width and right >= x - width and bottom <= y + height and top >= y - height
+
+    def project(self, size, x, y, scale, angle):
+        w, h = size
+        cosine = math.cos(angle) * self.pixels_per_metre / scale
+        sine = math.sin(angle) * self.pixels_per_metre / scale
+        offset_x = (x - self.left) * self.pixels_per_metre - cosine * w / 2 + sine * h / 2
+        offset_y = (self.top - y) * self.pixels_per_metre - sine * w / 2 - cosine * h / 2
+        return self.image.transform(size, Image.Transform.AFFINE,
+                                    (cosine, -sine, offset_x, sine, cosine, offset_y),
+                                    Image.Resampling.BILINEAR)
+
+    def paint_north_up(self, target, x, y, scale):
+        # Resize just the visible part of a world-aligned layer. The generic
+        # affine path transforms a canvas-sized image even for a small layer.
+        left = target.width / 2 + (self.left - x) * scale
+        top = target.height / 2 + (y - self.top) * scale
+        visible = resize_visible(self.image, target.size, left, top, scale / self.pixels_per_metre,
+                                 Image.Resampling.BILINEAR)
+        if visible is None:
+            return
+        patch, position = visible
+        if target.mode == "RGB":
+            target.paste(patch, position, patch)
+        else:
+            target.alpha_composite(patch, position)
+
+
+def terrain_layer(terrain, adjacent=()):
+    (xmin, ymin, xmax, ymax), count, heights, water = terrain
+    step = (xmax - xmin) / (count - 1)
+    valid = [v for v in heights if v is not None]
+    if not valid:
+        return None
+    low, high = min(valid), max(valid)
+    image = Image.new("RGBA", (count, count))
+    # Use a world-space fade around the edge of available terrain. A neighboring
+    # block on that side keeps the shared edge opaque.
+    fade_span = min((xmax - xmin) * 0.22, max(90, min(220, step * 11)))
+    epsilon = step * 1.05
+    west = [(y0, y1) for x0, y0, x1, y1 in adjacent if x0 < xmin and x1 >= xmin - epsilon]
+    east = [(y0, y1) for x0, y0, x1, y1 in adjacent if x1 > xmax and x0 <= xmax + epsilon]
+    south = [(x0, x1) for x0, y0, x1, y1 in adjacent if y0 < ymin and y1 >= ymin - epsilon]
+    north = [(x0, x1) for x0, y0, x1, y1 in adjacent if y1 > ymax and y0 <= ymax + epsilon]
+
+    # The perpendicular coordinate only decides whether a neighboring block
+    # covers this part of the edge.
+    def shared_offset(coordinate, edges):
+        return fade_span if any(start <= coordinate <= end for start, end in edges) else 0
+
+    south_shared = [shared_offset(xmin + x * step, south) for x in range(count)]
+    north_shared = [shared_offset(xmin + x * step, north) for x in range(count)]
+    pixels = []
+    for y in range(count - 1, -1, -1):
+        world_y = ymin + y * step
+        west_shared = shared_offset(world_y, west)
+        east_shared = shared_offset(world_y, east)
+        for x in range(count):
+            h = heights[y * count + x]
+            if h is None:
+                pixels.append((0, 0, 0, 0))
+                continue
+            left, right = heights[y * count + max(0, x - 1)], heights[y * count + min(count - 1, x + 1)]
+            below, above = heights[max(0, y - 1) * count + x], heights[min(count - 1, y + 1) * count + x]
+            dx = (right - left) / (2 * step) if left is not None and right is not None else 0
+            dy = (above - below) / (2 * step) if below is not None and above is not None else 0
+            shade = max(0, min(1, (0.45 * dx + 0.55 * dy + 0.7) / math.sqrt(1 + dx * dx + dy * dy)))
+            fraction = (h - low) / max(1, high - low)
+            if water is not None and h < water:
+                colour = (23, 54, 72)
+            else:
+                colour = (36 + fraction * 28, 54 + fraction * 18, 50 + fraction * 20)
+            distance = min(x * step + west_shared, (count - 1 - x) * step + east_shared,
+                           y * step + south_shared[x], (count - 1 - y) * step + north_shared[x], fade_span)
+            blend = distance / fade_span
+            alpha = round(255 * blend * blend * (3 - 2 * blend))
+            pixels.append(tuple(round(channel * (0.67 + shade * 0.50)) for channel in colour) + (alpha,))
+    image.putdata(pixels)
+    return Layer(image, xmin - step / 2, ymax + step / 2, 1 / step)
+
+
+def preview_backdrop(level, terrain):
+    scene = MapLayers(level, preview_only=True)
+    if terrain:
+        left = min(tile[0] for tile in terrain)
+        bottom = min(tile[1] for tile in terrain)
+        right = max(tile[2] for tile in terrain)
+        top = max(tile[3] for tile in terrain)
+        scale = 640 / max(right - left, top - bottom)
+        margin = 5
+        image = Image.new("RGBA", (math.ceil((right - left) * scale) + margin * 2,
+                                   math.ceil((top - bottom) * scale) + margin * 2))
+        draw = ImageDraw.Draw(image)
+        for x0, y0, x1, y1, shade in terrain:
+            bounds = (margin + round((x0 - left) * scale), margin + round((top - y1) * scale),
+                      margin + round((x1 - left) * scale), margin + round((top - y0) * scale))
+            draw.rectangle(bounds, fill=(round(39 + shade * 27), round(58 + shade * 22), round(48 + shade * 19), 230))
+        scene.terrain.append(Layer(image.filter(ImageFilter.GaussianBlur(2)), left - margin / scale,
+                                   top + margin / scale, scale))
+    return scene
+
+
+def outline_points(nodes):
+    """Continuous width ribbons from authored control nodes, with shared joins."""
+    points = [nodes[0]]
+    for node in nodes[1:]:
+        if math.hypot(node[0] - points[-1][0], node[1] - points[-1][1]) > 0.001:
+            points.append(node)
+    if len(points) < 2:
+        return []
+    normals = []
+    for a, b in zip(points, points[1:]):
+        dx, dy = b[0] - a[0], b[1] - a[1]
+        length = math.hypot(dx, dy)
+        normals.append((-dy / length, dx / length))
+    result = []
+    closed = points[0][:2] == points[-1][:2]
+    for i, (x, y, z, width) in enumerate(points):
+        first = normals[i - 1] if i or closed else normals[0]
+        second = normals[i] if i < len(normals) else normals[0] if closed else normals[-1]
+        nx, ny = first[0] + second[0], first[1] + second[1]
+        length = math.hypot(nx, ny)
+        if length < 1e-5:
+            nx, ny = second
+        else:
+            nx, ny = nx / length, ny / length
+        offset = min(100, max(0.25, width / 2)) / max(0.4, nx * second[0] + ny * second[1])
+        result.append((x, y, z, x + nx * offset, y + ny * offset, x - nx * offset, y - ny * offset))
+    return result
+
+
+@dataclass
+class RoadRaster:
+    layer: Layer
+    x: float
+    y: float
+    scale: float
+    draw_radius: float
+    allowed_movement: float
+
+    def contains(self, x, y, radius):
+        return max(abs(self.x - x), abs(self.y - y)) + radius <= self.draw_radius
+
+
+class MapLayers:
+    CELL = 256
+
+    def __init__(self, level, *, preview_only=False):
+        self.level = level
+        self.preview_only = preview_only
+        bounds = [sample[0] for sample in level.terrain]
+        self.terrain = []
+        for index, sample in enumerate(level.terrain):
+            layer = terrain_layer(sample, bounds[:index] + bounds[index + 1:])
+            if layer:
+                self.terrain.append(layer)
+        self.cells, self.long, self.segments = {}, [], []
+        for nodes, grip in level.roads:
+            samples = outline_points(nodes)
+            for left, right in zip(samples, samples[1:]):
+                segment = left, right, grip
+                i = len(self.segments)
+                self.segments.append(segment)
+                xa, xb = min(left[3], left[5], right[3], right[5]), max(left[3], left[5], right[3], right[5])
+                ya, yb = min(left[4], left[6], right[4], right[6]), max(left[4], left[6], right[4], right[6])
+                x1, x2, y1, y2 = (math.floor(v / self.CELL) for v in (xa, xb, ya, yb))
+                if (x2 - x1 + 1) * (y2 - y1 + 1) > 128:
+                    self.long.append(i)
+                    continue
+                for ix in range(x1, x2 + 1):
+                    for iy in range(y1, y2 + 1):
+                        self.cells.setdefault((ix, iy), []).append(i)
+
+    def roads(self, x, y, scale, radius):
+        # Reuse this north-up image as the vehicle moves and the camera orbits.
+        movement = max(60, radius * 0.28)
+        extent = radius + movement + 12
+        density = min(3 * scale, 1024 / extent)
+        side = min(2048, max(4, math.ceil(2 * extent * density)))
+        density = side / (2 * extent)
+        image = Image.new("RGBA", (side, side))
+        canvas = ImageDraw.Draw(image)
+        ids = set(self.long)
+        first_x, last_x = math.floor((x - extent) / self.CELL), math.floor((x + extent) / self.CELL)
+        first_y, last_y = math.floor((y - extent) / self.CELL), math.floor((y + extent) / self.CELL)
+        if (last_x - first_x + 1) * (last_y - first_y + 1) <= len(self.cells):
+            for ix in range(first_x, last_x + 1):
+                for iy in range(first_y, last_y + 1):
+                    ids.update(self.cells.get((ix, iy), ()))
+        else:
+            for (ix, iy), segments in self.cells.items():
+                if first_x <= ix <= last_x and first_y <= iy <= last_y:
+                    ids.update(segments)
+        left, top = x - extent, y + extent
+
+        def at(segment, index):
+            return ((segment[index] - left) * density, (top - segment[index + 1]) * density)
+
+        layers = {}
+        for index in sorted(ids):
+            a, b, grip = self.segments[index]
+            altitude = math.floor((a[2] + b[2]) / 8)
+            color = PAVED_ROAD if grip >= 0.9 else DIRT_ROAD if grip >= 0.25 else TRAIL_ROAD
+            layers.setdefault(altitude, []).append((at(a, 3), at(b, 3), at(b, 5), at(a, 5),
+                                                   at(a, 0), at(b, 0), color))
+        outline_width = max(1, round(1.15 * density / scale))
+        center_width = max(1, round(density / scale))
+        for altitude in sorted(layers):
+            segments = layers[altitude]
+            for a0, b0, b1, a1, *_ in segments:
+                canvas.line((a0, b0), fill=ROAD_EDGE, width=outline_width)
+                canvas.line((a1, b1), fill=ROAD_EDGE, width=outline_width)
+            for a0, b0, b1, a1, start, end, color in segments:
+                canvas.polygon((a0, b0, b1, a1), fill=color)
+                canvas.line((start, end), fill=color, width=center_width)
+        # Filter the supersampled roads once when the cache is built. Rotation
+        # can then use the cheaper bilinear transform on each displayed frame.
+        display_side = min(side, max(4, math.ceil(3.5 * extent * scale)))
+        if display_side < side:
+            image = image.resize((display_side, display_side), Image.Resampling.LANCZOS)
+            density = display_side / (2 * extent)
+        return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement)
+
+
+def visible_fraction(a, b, width, height):
+    left, right = 0.0, 1.0
+    for start, end, limit in zip(a, b, (width, height)):
+        delta = end - start
+        if not delta:
+            if start < 0 or start > limit:
+                return None
+            continue
+        near, far = sorted((-start / delta, (limit - start) / delta))
+        left, right = max(left, near), min(right, far)
+        if left >= right:
+            return None
+    return left, right
+
+
+def draw_route(draw, route, project, width, height, drift_guide, saved, font, selected_waypoint=None):
+    color = SAVED_COLOR if saved else ROAD_COLOR
+    for leg in route.legs:
+        on_screen = [project(*p[:2]) for p in (route.line or leg.points)]
+        if saved or leg.road:
+            draw.line(on_screen, fill="#102437", width=6, joint="curve")
+            draw.line(on_screen, fill=color, width=3, joint="curve")
+        else:
+            # Keep a coherent dash pattern as the route is zoomed or rotated.
+            travel = 0.0
+            for a, b in zip(on_screen, on_screen[1:]):
+                length = point_distance(a, b)
+                if length < 0.01:
+                    continue
+                visible = visible_fraction(a, b, width, height)
+                if not visible:
+                    travel += length
+                    continue
+                offset, end = (t * length for t in visible)
+                first_dash = math.floor((travel + offset) / 10)
+                last_dash = math.ceil((travel + end) / 10)
+                for dash in range(first_dash, last_dash):
+                    start = dash * 10 - travel
+                    u, v = max(offset, start) / length, min(end, start + 5) / length
+                    if u < v:
+                        draw.line(((a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u),
+                                   (a[0] + (b[0] - a[0]) * v, a[1] + (b[1] - a[1]) * v)),
+                                  fill=color, width=2)
+                travel += length
+        if drift_guide and leg.guide:
+            for i, (a, b) in enumerate(zip(leg.guide, leg.guide[1:])):
+                if max(point_distance(a, leg.points[i]), point_distance(b, leg.points[i+1])) > 0.24:
+                    draw.line((project(*a[:2]), project(*b[:2])), fill=GUIDE_COLOR, width=2)
+    for i, p in enumerate(() if saved else route.waypoints):
+        x, y = project(*p[:2])
+        if not (-8 <= x <= width + 8 and -8 <= y <= height + 8):
+            continue
+        selected = i == selected_waypoint
+        draw.ellipse((x-7, y-7, x+7, y+7), fill="#ffd180" if selected else "#192c47",
+                     outline="#fff0cc" if selected else ROAD_COLOR)
+        draw.text((x, y), str(i + 1), anchor="mm", font=font, fill="#192c47" if selected else "#f0f5ff")
+
+
+def map_scale_bar(width, scale, metric=True):
+    units_per_metre = 1 if metric else 3.28084
+    bar_target = min(64, width / 4)
+    distance = max(1, round(bar_target * units_per_metre / scale))
+    return f"{distance:,} {'m' if metric else 'ft'}", distance * scale / units_per_metre
+
+
+def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
+             saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False):
+    w, h = size
+    scale = min(w, h) / (zoom * 2)
+    map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
+    if pose is None and center is None:
+        return map_image
+    font = map_font()
+    x, y = center or (pose.x, pose.y)
+    cosine, sine = math.cos(rotation) * scale, math.sin(rotation) * scale
+    cx, cy = w / 2, h / 2
+
+    def at(wx, wy):
+        dx, dy = wx - x, wy - y
+        return cx + dx * cosine - dy * sine, cy - dx * sine - dy * cosine
+
+    draw = ImageDraw.Draw(map_image)
+    spacing = 10 ** math.floor(math.log10(zoom / 2))
+    radius = math.hypot(w, h) / (2 * scale)
+    for xi in range(math.floor((x - radius) / spacing), math.ceil((x + radius) / spacing)):
+        wx = xi * spacing
+        draw.line((at(wx, y - radius), at(wx, y + radius)), fill="#1e2e3c")
+    for yi in range(math.floor((y - radius) / spacing), math.ceil((y + radius) / spacing)):
+        wy = yi * spacing
+        draw.line((at(x - radius, wy), at(x + radius, wy)), fill="#1e2e3c")
+    layers = list(scene.terrain) if scene is not None else []
+    if roads and roads.contains(x, y, radius):
+        layers.append(roads.layer)
+    for layer in layers:
+        if not rotation:
+            layer.paint_north_up(map_image, x, y, scale)
+        else:
+            patch = layer.project(size, x, y, scale, rotation)
+            if opaque:
+                map_image.paste(patch, (0, 0), patch)
+            else:
+                map_image.alpha_composite(patch)
+    for old, new in zip(trail, list(trail)[1:]):
+        if not new[2]:
+            draw.line((at(old[0], old[1]), at(new[0], new[1])), fill="#58a3aa", width=2)
+    if scene:
+        labels = []
+        for wx, wy, name in scene.level.points:
+            px, py = at(wx, wy)
+            if not (12 < px < w - 12 and 16 < py < h - 16) or math.hypot(px - cx, py - cy) < 24:
+                continue
+            draw.polygon(((px, py-4), (px+4, py), (px, py+4), (px-4, py)), fill="#eadab6")
+            name = name[:28]
+            label_width = int(font.getlength(name)) + 8
+            tx, ty = min(px + 6, w - label_width - 4), py - 7
+            if any(abs(tx - lx) < label_width + 20 and abs(ty - ly) < 17 for lx, ly in labels):
+                continue
+            labels.append((tx, ty))
+            draw.rounded_rectangle((tx, ty, tx + label_width, ty + 14), radius=2, fill=theme.SURFACE)
+            draw.text((tx + 4, ty + 1), name, font=font, fill=theme.TEXT)
+    if route:
+        draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint)
+    if pose:
+        px, py = at(pose.x, pose.y)
+        bearing = pose.heading - rotation
+        c, s = math.cos(bearing), math.sin(bearing)
+        arrow = [(px + a*c - b*s, py + a*s + b*c) for a, b in [(0, -13), (9, 10), (0, 6), (-9, 10)]]
+        draw.polygon(arrow, fill=theme.ACCENT, outline=theme.BG, width=2)
+    if not navigation:
+        return map_image
+    compass = max(12, min(w, h) / 2 - (20 if map_preview else 47))
+    nx, ny = cx - math.sin(rotation) * compass, cy - math.cos(rotation) * compass
+    draw.ellipse((nx-9, ny-9, nx+9, ny+9), fill=theme.BG, outline=theme.EDGE)
+    draw.text((nx, ny), "N", anchor="mm", font=font, fill=theme.TEXT)
+    if h < 46:
+        return map_image
+    label, bar_width = map_scale_bar(w, scale, metric)
+    left = 8
+    right = left + 14 + max(bar_width, font.getlength(label))
+    draw.rounded_rectangle((left, h - 36, right, h - 8), radius=3, fill=theme.BG, outline=theme.DIVIDER)
+    draw.text((left + 7, h - 31), label, font=font, fill=theme.TEXT)
+    draw.line((left + 7, h - 14, left + 7 + bar_width, h - 14), fill=theme.MUTED, width=2)
+    if pose:
+        speed = f"{pose.speed * 2.236936:.0f} mph"
+        right = w - 8
+        speed_left = right - 16 - font.getlength(speed)
+        draw.rounded_rectangle((speed_left, h - 36, right, h - 8), radius=3, fill=theme.BG, outline=theme.DIVIDER)
+        draw.text(((speed_left + right) / 2, h - 22), speed, anchor="mm", font=font, fill=theme.TEXT)
+    return map_image

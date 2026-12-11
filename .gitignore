@@ -1,0 +1,19 @@
+dist/
+__pycache__/
+*.py[cod]
+node_modules/
+.test-tmp/
+.tools/
+test-profile/
+backups/
+validation-artifacts/
+.env
+.env.*
+relay sync/
+universalMinimapOverlay/
+*.log
+*.lnk
+*.relay-map.json
+*.relay-route.json
+relay-upload*.dat
+relay-link*.dat
