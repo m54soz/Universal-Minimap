@@ -15,11 +15,13 @@ from unittest.mock import Mock, call, patch
 from zipfile import ZipFile
 import json
 import math
+import os
 import socket
+import sys
 import unittest
 
 from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, MOTION_PACKET, MotionPortError,
-                         MotionReceiver, Pose, decode_motion, load_level)
+                         MotionReceiver, Pose, decode_motion, load_level, read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
 from drift import ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, RoadGraph, Route, RouteStore, markers_for, move_waypoint, plan_route, read_route, route_start_pose
 from drift_arrows import ARROW_MODES, DRIFT_COLOR, ROUTE_COLORS, RoadArrows, marker_color
@@ -29,8 +31,8 @@ from live_reload import ReloadSession, background_process_options, read_saved_st
 from map_cache import encode_portable, map_fingerprint, write_bytes
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
 from map_preview import PreviewRoadCache, draw_preview, fitted_view
-from minimap_overlay import (Overlay, detect_sync_folder, main, read_arrow_mode, relay_sync_folder, show_overlay_window,
-                             startup_relay_account)
+from minimap_overlay import (Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
+                             relay_sync_folder, show_overlay_window, startup_relay_account)
 from relay_browser import RelayRouteBrowser
 from relay_catalog import (BRIDGE_FORMAT, CatalogError, CatalogRoute, FolderCatalog, find_routes, map_label,
                            follow_route, preview_route, preview_viewport, published_history, remove_upload,
@@ -48,6 +50,53 @@ from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVA
 
 
 class OverlayTests(unittest.TestCase):
+    def test_launcher_metadata_finds_custom_install_and_active_user_folder(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            game = root / "Custom Install"
+            (game / "content" / "levels").mkdir(parents=True)
+            launcher = root / "BeamNG"
+            launcher.mkdir()
+            (launcher / "BeamNG.drive.ini").write_text(f'installPath = "{game}"\n', encoding="utf-8-sig")
+            (game / "startup.ini").write_text('[filesystem]\nUserPath = "../Custom Profile"\n', encoding="utf-8")
+            user = root / "Custom Profile"
+            current = user / "current"
+            current.mkdir(parents=True)
+            with patch.dict(os.environ, {"LOCALAPPDATA": str(root)}):
+                self.assertEqual(find_game(), game)
+                self.assertEqual(default_profile(game), current)
+                (user / "beamng.log").touch()
+                self.assertEqual(default_profile(game), user)
+                (current / "beamng.log").touch()
+                self.assertEqual(default_profile(game), current)
+                (game / "startup.ini").write_text("[filesystem]\nUserPath =\n", encoding="utf-8")
+                self.assertEqual(default_profile(game), launcher / "BeamNG.drive" / "current")
+
+    def test_launch_uses_saved_motion_port_and_preserves_an_explicit_override(self):
+        with TemporaryDirectory() as directory:
+            profile = Path(directory)
+            settings = profile / "settings" / "settings.json"
+            self.assertEqual(read_motion_settings(profile).port, 4444)
+            settings.parent.mkdir()
+            settings.write_text("{}", encoding="utf-8")
+            self.assertIn("Turn on MotionSim", read_motion_settings(profile).waiting_message(4444))
+            settings.write_text(json.dumps({"protocols_motionSim_enabled": True, "protocols_motionSim_port": 4567}),
+                                encoding="utf-8")
+            self.assertIn("4567", read_motion_settings(profile).waiting_message(4444))
+            arguments = ["minimap_overlay.py", "--game", directory, "--profile", directory, "--link-relay"]
+            with patch("minimap_overlay.startup_relay_account", return_value=True) as start:
+                with patch.object(sys, "argv", arguments):
+                    self.assertEqual(main(), 0)
+                    self.assertEqual(start.call_args.args[0].udp_port, 4567)
+                with patch.object(sys, "argv", [*arguments, "--udp-port", "4445"]):
+                    self.assertEqual(main(), 0)
+                    self.assertEqual(start.call_args.args[0].udp_port, 4445)
+            settings.write_text(json.dumps({"protocols_motionSim_enabled": True, "protocols_motionSim_port": False,
+                                            "protocols_motionSim_address": "example.invalid"}), encoding="utf-8")
+            motion = read_motion_settings(profile)
+            self.assertEqual(motion.port, 4444)
+            self.assertIn("Set its address to 127.0.0.1", motion.waiting_message(4444))
+
     def test_map_library_and_uploads_resolve_untranslated_map_titles(self):
         self.assertEqual(map_label("derby", "levels.derby.info.title"), "Derby")
         self.assertEqual(map_label("jungle_rock_island", "Levels Jungle Rock Island Info Title"), "Jungle Rock Island")

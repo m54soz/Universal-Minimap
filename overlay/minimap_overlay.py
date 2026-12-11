@@ -3,6 +3,7 @@
 import argparse
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from configparser import ConfigParser, Error as ConfigError
 from functools import partial
 import json
 import math
@@ -16,7 +17,7 @@ from tkinter import messagebox
 from traceback import format_exception
 
 from beamng_data import (CameraReader, LevelData, LevelLog, MotionPortError, MotionReceiver, Pose, load_level,
-                         motion_enabled, safe_level)
+                         read_motion_settings, safe_level)
 from drift import RouteStore
 from drift_arrows import ARROW_MODES, RoadArrows
 from drift_editor import DriftEditor
@@ -43,6 +44,17 @@ SUBTLE = theme.MUTED
 
 
 def find_game():
+    local_ini = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BeamNG" / "BeamNG.drive.ini"
+    try:
+        for line in local_ini.read_text(encoding="utf-8-sig").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip().casefold() == "installpath":
+                path = Path(value.strip().strip('"'))
+                if path.is_absolute() and (path / "content" / "levels").is_dir():
+                    return path
+                break
+    except (OSError, ValueError):
+        pass
     steam = Path(os.environ.get("ProgramFiles(x86)", "C:/Program Files (x86)")) / "Steam"
     steam_roots = [steam]
     if sys.platform == "win32":
@@ -71,7 +83,19 @@ def find_game():
     return next((path for path in candidates if (path / "content" / "levels").is_dir()), candidates[0])
 
 
-def default_profile():
+def default_profile(game):
+    startup = ConfigParser(interpolation=None)
+    try:
+        startup.read(game / "startup.ini", encoding="utf-8-sig")
+        user_path = startup.get("filesystem", "UserPath", fallback="").strip().strip('"')
+        if user_path:
+            folder = (game / user_path).resolve()
+            current = folder / "current"
+            if (folder / "beamng.log").is_file() and not (current / "beamng.log").is_file():
+                return folder
+            return current if current.is_dir() else folder
+    except (OSError, ValueError, ConfigError):
+        pass
     return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "BeamNG/BeamNG.drive/current"
 
 
@@ -214,7 +238,7 @@ class Overlay:
         self.last_pose = self.last_log = self.last_camera = self.last_render = 0.0
         self.last_camera_pose = 0.0
         self.last_settings_check = 0.0
-        self.motion_enabled = None
+        self.motion_settings = read_motion_settings(args.profile)
         self.last_graph_try = self.last_level_probe = 0.0
         self.runtime_roads = False
         self.redraw = True
@@ -797,7 +821,7 @@ class Overlay:
         self.refresh_relay(now)
         if self.pose is None and not self.args.demo and now - self.last_settings_check >= 2:
             self.last_settings_check = now
-            self.motion_enabled = motion_enabled(self.args.profile)
+            self.motion_settings = read_motion_settings(self.args.profile)
         self.refresh_camera(now)
 
         width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
@@ -960,7 +984,7 @@ class Overlay:
                     round(math.remainder(pose.heading - rotation, math.tau) * 32)) if pose else None
         rotation_key = round(math.remainder(rotation, math.tau) * math.hypot(width, height) / 2)
         key = (pose_key, rotation_key, orientation, camera_linked, camera_issue, self.camera_online_block,
-               self.motion_enabled, width, height, zoom_range, center, id(route), browsing, self.drift_guidance,
+               self.motion_settings, width, height, zoom_range, center, id(route), browsing, self.drift_guidance,
                self.arrow_status, backdrop_status)
         if key == self.frame_key and not self.redraw:
             return
@@ -978,12 +1002,8 @@ class Overlay:
         self.photos = self.photo_type(result, master=self.root)
         self.canvas.itemconfigure(self.image, image=self.photos)
         self.canvas.coords(self.message, width / 2, height / 2)
-        waiting_messages = {
-            True: "Waiting for MotionSim packets\nEnter a vehicle and resume play",
-            False: "MotionSim is off in BeamNG\nOptions → Other → Protocols",
-            None: f"Waiting for BeamNG telemetry\nMotionSim UDP · 127.0.0.1:{self.args.udp_port}",
-        }
-        self.canvas.itemconfigure(self.message, text="" if self.pose or previewing else waiting_messages[self.motion_enabled])
+        message = "" if self.pose or previewing else self.motion_settings.waiting_message(self.args.udp_port)
+        self.canvas.itemconfigure(self.message, text=message)
         if self.args.demo:
             status = "Preview · simulated telemetry"
         elif browsing:
@@ -999,7 +1019,8 @@ class Overlay:
         elif self.graph_job:
             status = "Loading live road graph…"
         elif self.pose and not self.level:
-            status = "Waiting to identify the level"
+            status = ("Waiting to identify the level" if self.log.identity is not None
+                      else "BeamNG log not found · Check the user folder")
         elif self.pose and orientation == "camera" and self.camera_online_block:
             status = "BeamMP pauses the camera feed · North up"
         elif self.pose and orientation == "camera" and not camera_linked:
@@ -1108,9 +1129,9 @@ def startup_relay_account(args, session, *, force=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--game", type=Path, default=find_game(), help="BeamNG.drive installation directory")
-    parser.add_argument("--profile", type=Path, default=default_profile(), help="Active BeamNG user directory")
-    parser.add_argument("--udp-port", type=int, default=4444, help="BeamNG MotionSim UDP destination")
+    parser.add_argument("--game", type=Path, help="Override the detected BeamNG.drive installation directory")
+    parser.add_argument("--profile", type=Path, help="Override the detected BeamNG user directory")
+    parser.add_argument("--udp-port", type=int, help="Override the MotionSim port saved in BeamNG")
     parser.add_argument("--camera-port", type=int, help="Override the auto-detected local MCP port, or use 0 to skip it")
     parser.add_argument("--level", type=str, help="Use this level instead of the current BeamNG log")
     parser.add_argument("--shared-maps", type=Path, help="Reuse and save prepared map data in this shared folder")
@@ -1127,6 +1148,10 @@ def main():
     parser.add_argument("--show-relay-setup", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--reload-session", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
+    args.game = args.game or find_game()
+    args.profile = args.profile or default_profile(args.game)
+    if args.udp_port is None:
+        args.udp_port = read_motion_settings(args.profile).port
     if args.level and not safe_level(args.level):
         parser.error("invalid level identifier")
     if not 1 <= args.udp_port <= 65535 or (args.camera_port is not None and not 0 <= args.camera_port <= 65535):

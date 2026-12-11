@@ -35,17 +35,41 @@ MP_EVENT = re.compile(r"^\s*[\d.]+\|[A-Z](?:" + "|".join(map(re.escape, (MP_JOIN
 MP_NICKNAME = re.compile(r"^\s*[\d.]+\|[A-Z]\|GELua\.MPConfig\.setNickname\|\s*Nickname Set To: ([^\r\n]{1,320})\r?$",
                          re.MULTILINE)
 LOG_CHUNK = 512 * 1024
+DEFAULT_MOTION_PORT = 4444
 
 
-def motion_enabled(profile: Path) -> bool | None:
-    """Read the user's saved choice without assuming that packets are flowing."""
+@dataclass(frozen=True)
+class MotionSettings:
+    enabled: bool | None = None
+    address: str = "127.0.0.1"
+    port: int = DEFAULT_MOTION_PORT
+
+    def waiting_message(self, listening_port):
+        if self.enabled is False:
+            return "Turn on MotionSim UDP in BeamNG\nOptions → Other → Protocols"
+        if self.address.casefold() not in ("127.0.0.1", "localhost"):
+            return "MotionSim is sending to another address\nSet its address to 127.0.0.1"
+        if self.port != listening_port:
+            return f"BeamNG uses MotionSim port {self.port}\nMinimap is listening on {listening_port}"
+        if self.enabled:
+            return "Waiting for MotionSim packets\nEnter your vehicle and resume driving"
+        return "Waiting for BeamNG telemetry\nCheck Options → Other → Protocols"
+
+
+def read_motion_settings(profile: Path) -> MotionSettings:
     try:
         with (profile / "settings" / "settings.json").open(encoding="utf-8-sig") as stream:
             settings = json.load(stream)
     except (OSError, ValueError):
-        return None
-    enabled = settings.get("protocols_motionSim_enabled") if isinstance(settings, dict) else None
-    return enabled if isinstance(enabled, bool) else None
+        return MotionSettings()
+    if not isinstance(settings, dict):
+        return MotionSettings()
+    enabled = settings.get("protocols_motionSim_enabled", False)
+    address = settings.get("protocols_motionSim_address")
+    port = settings.get("protocols_motionSim_port")
+    return MotionSettings(enabled if isinstance(enabled, bool) else None,
+                          address.strip() if isinstance(address, str) else "127.0.0.1",
+                          port if type(port) is int and 1 <= port <= 65535 else DEFAULT_MOTION_PORT)
 
 
 def is_pause_route(route):
@@ -91,7 +115,7 @@ class MotionReceiver:
         except OSError as exc:
             self.socket.close()
             if exc.errno == EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048):
-                alternate = 4445 if port == 4444 else 4444
+                alternate = 4445 if port == DEFAULT_MOTION_PORT else DEFAULT_MOTION_PORT
                 raise MotionPortError(
                     f"MotionSim UDP port {port} on 127.0.0.1 is unavailable.\n\n"
                     "Close the app already using that port, or set a different port in BeamNG's "

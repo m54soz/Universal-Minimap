@@ -4,7 +4,7 @@ This companion window displays your own vehicle's position while you play BeamNG
 
 **Universal-Minimap-Setup.exe** installs the Windows x64 overlay with its Python runtime and dependencies. See **READ ME.txt** for first-run setup.
 
-1. In BeamNG, open **Options → Other → Protocols** and enable **MotionSim UDP protocol**. Set the address to **127.0.0.1**, port **4444** and update rate **60 Hz**. If MotionSim already drives another local app, choose an unused port and pass the same port with `--udp-port` to the launcher.
+1. In BeamNG, open **Options → Other → Protocols** and enable **MotionSim UDP protocol**. Use address **127.0.0.1** and leave the port at **4444** for a default setup. The minimap reads the saved port when it opens. After changing the port in BeamNG, close the minimap with **×** and reopen it. Use `--udp-port` to override detection.
 2. Use **Borderless** or **Windowed** display mode so Windows can place the overlay over the game. The overlay hides while BeamNG’s Escape menu is open or another app has focus. It returns when you resume driving with BeamNG in front.
 3. Run **Universal-Minimap-Setup.exe** and click **Launch Universal Minimap** when setup finishes. Setup closes and opens the Relay account screen. The files are installed under `%USERPROFILE%\Documents\universal-minimap`. The first launch creates a **Universal Minimap** desktop shortcut and matching shortcuts for the installed launchers. Get into your vehicle, drag the top bar to move the map or drag the lower-right corner to resize it. Use the **×** to close it.
 
@@ -17,6 +17,8 @@ The launcher watches the Python files beside it. Saved updates in that folder ap
 The overlay starts in **Vehicle Up**. Use the top-right button to cycle orientations. For **Camera Up** in single-player, turn on **Enable MCP server** in **Options → Other → Advanced**. **Camera Wait** indicates the overlay is waiting for a usable camera angle. The installed BeamMP client pauses MCP while connected, so the overlay shows **Camera Off** and keeps the map north-up if you selected camera mode. **Vehicle Up** and **North Up** work with MotionSim alone. A vehicle must be seated and the simulation running for MotionSim to send packets.
 
 The overlay identifies each level from BeamNG's local log and reads authored roads, terrain and spawn markers from installed maps, including downloaded BeamMP maps. The map filename can differ from the level name. When the local MCP endpoint is available, the overlay can also read the current level's live navigation graph if it can't read authored roads. Road corners and widths from files are reconstructed from authored control points. If a level exposes neither readable roads nor terrain, the overlay shows a compass, position grid and trail. The overlay currently shows your own vehicle and trail.
+
+If the overlay has no movement in BeamMP, try driving a stock map in single-player first. Offline mode works for this test. If the marker moves and the overlay says the BeamNG log is missing, open **Manage User Folder → Open in Explorer** in the BeamNG launcher. If you start BeamNG with a separate user-folder override, pass that exact folder to `Start Universal Minimap.cmd` using `--profile "path to user folder"`.
 
 ## Custom routes
 

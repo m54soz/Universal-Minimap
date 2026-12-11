@@ -15,7 +15,8 @@ FIRST STARTUP
 
 BEAMNG SETTINGS
 1. In Options > Other > Protocols, enable MotionSim UDP protocol. Use address
-   127.0.0.1, port 4444, and 60 Hz if the update rate is shown.
+   127.0.0.1 and leave the port at 4444 for a default setup. If you change the
+   port, close and reopen the minimap so it reads the saved setting.
 2. Set the display mode to Borderless or Windowed.
 3. Optional for single-player Camera Up, road arrows, and Go to start. Turn on
    Enable MCP server in Options > Other > Advanced.
@@ -29,4 +30,6 @@ FIRST USE
    waypoints at bends and along your chosen branch, and click Save. With Relay
    online, use Find routes to browse shared routes for the current map.
 
+If movement is missing in BeamMP, try a stock map in single-player first.
+Choose Use offline mode in the minimap if you only want to test the map.
 See README.md for troubleshooting and the full feature guide.
