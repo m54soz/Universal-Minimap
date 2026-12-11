@@ -47,7 +47,7 @@ from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, dow
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
 from PIL import Image, ImageColor, ImageDraw
-from render import DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, map_projection, terrain_layer
+from render import DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, map_projection, paint_grid, terrain_layer
 from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
 import ui_theme as theme
 
@@ -76,7 +76,6 @@ class OverlayTests(unittest.TestCase):
         overlay.root = object()
         overlay.photo_type = Mock()
         overlay.photos = overlay.back_photo = None
-        overlay.backdrop_limit, overlay.light_frames = 110_000, 0
         overlay.canvas = Mock()
         overlay.image, overlay.message = 9, 10
         overlay.direction, overlay.title, overlay.dot, overlay.status = (Mock() for _ in range(4))
@@ -88,28 +87,28 @@ class OverlayTests(unittest.TestCase):
         overlay.render(350, 300, 1.04)
         self.assertEqual(overlay.hud_worker.submit.call_count, 1)
 
-        first.set_result(("first frame", 0.006))
+        first.set_result("first frame")
         overlay.render(350, 300, 1.05)
         overlay.photo_type.assert_called_once_with("first frame", master=overlay.root)
         self.assertEqual(overlay.hud_worker.submit.call_count, 1)
         self.assertEqual(overlay.image_position, (-46, -36))
         self.assertIs(overlay.navigation.draw.call_args.args[2], overlay.pose)
 
-        overlay.pose = Pose(17, 0, 0, 100, 0)
+        overlay.pose = Pose(21, 0, 0, 100, 0)
         overlay.render(350, 300, 1.10)
         self.assertEqual(overlay.hud_worker.submit.call_count, 2)
-        self.assertEqual(overlay.hud_worker.submit.call_args.kwargs["center"], (17, 0))
+        self.assertEqual(overlay.hud_worker.submit.call_args.kwargs["center"], (21, 0))
         overlay.pose = Pose(23, 0, 0, 100, 0)
         overlay.render(350, 300, 1.13)
         self.assertEqual(overlay.hud_worker.submit.call_count, 2)
         self.assertEqual(overlay.image_position, (-58, -36))
 
-        second.set_result(("frame from old zoom", 0.006))
+        second.set_result("frame from old zoom")
         overlay.map_viewport.return_value = (None, 120)
         overlay.hud_worker.submit.side_effect = None
         overlay.render(350, 300, 1.15)
         self.assertEqual(overlay.photo_type.call_count, 1)
-        self.assertEqual(overlay.hud_worker.submit.call_args.args[5], 148.8)
+        self.assertEqual(overlay.hud_worker.submit.call_args.args[4], 148.8)
 
     def test_scrolling_hud_keeps_car_aligned_with_the_map_when_the_margin_runs_out(self):
         view = DrivingViewport((300, 250), (10, 20), 2, math.pi / 2)
@@ -122,12 +121,11 @@ class OverlayTests(unittest.TestCase):
             self.assertGreaterEqual(image[1] + view.raster_size[1], view.size[1])
             self.assertEqual(player, tuple(a + b for a, b in zip(image, project(pose.x, pose.y))))
 
-    def test_driving_backdrop_caps_pixel_work_and_draws_marker_at_window_resolution(self):
+    def test_driving_backdrop_and_marker_keep_window_resolution(self):
         pose = Pose(40, -12, 0, 90, 0)
         with patch("render.draw_backdrop", wraps=draw_backdrop) as backdrop:
-            frame = draw_map((700, 500), pose, 0, 160, None, None, (), opaque=True, backdrop_limit=110_000)
-        internal = backdrop.call_args.args[0]
-        self.assertLess(internal[0] * internal[1], 111_000)
+            frame = draw_map((700, 500), pose, 0, 160, None, None, (), opaque=True)
+        self.assertEqual(backdrop.call_args.args[0], (700, 500))
         self.assertEqual(frame.size, (700, 500))
         self.assertEqual(frame.getpixel((350, 245)), ImageColor.getrgb(theme.ACCENT))
 
@@ -207,6 +205,7 @@ class OverlayTests(unittest.TestCase):
         overlay.scene, overlay.worker = scene, Mock()
         overlay.level_job = overlay.graph_job = overlay.road_job = overlay.map_preview = None
         overlay.camera_available = False
+        overlay.next_road_request = 0
         overlay.keys = SimpleNamespace(visible=True)
         overlay.map_viewport = Mock(return_value=(None, 80))
         for x in (-750, 800):
@@ -216,6 +215,38 @@ class OverlayTests(unittest.TestCase):
         scene.prepare_driving()
         self.assertIs(scene.driving_layer, layer)
         overlay.worker.submit.assert_not_called()
+        overlay.roads = None
+        overlay.update_assets(2.0, 3.0, 160, 160)
+        self.assertIsNotNone(overlay.worker.submit.call_args.kwargs["grid_spacing"])
+
+    def test_detailed_driving_tile_draws_thin_roads_at_native_resolution_and_avoids_repainting_grid(self):
+        size, zoom = (922, 802), 66
+        scale = min(size) / (2 * zoom)
+        radius = math.hypot(*size) / (2 * scale)
+        data = LevelData("Fixture", [
+            ([(-6000, 20, 0, 2), (6000, 20, 0, 2)], 1),
+        ], [], [])
+        scene = MapLayers(data)
+        scene.prepare_driving()
+        roads = scene.roads(0, 0, scale, radius, include_terrain=True, grid_spacing=10)
+        self.assertLess(scene.driving_layer.pixels_per_metre, scale)
+        self.assertGreaterEqual(roads.layer.pixels_per_metre, scale)
+        with patch("render.paint_grid", wraps=paint_grid) as grid:
+            sharp = draw_backdrop(size, 0, 0, 0.3, zoom, scene, roads, False, True)
+            grid.assert_not_called()
+            fallback = draw_backdrop(size, 0, 0, 0.3, zoom, scene, None, False, True)
+            grid.assert_called_once()
+        pavement = ImageColor.getrgb("#a6b8bb")
+        sharp_colors = {color: count for count, color in sharp.getcolors(50_000)}
+        fallback_colors = {color: count for count, color in fallback.getcolors(50_000)}
+        self.assertEqual(sharp.size, size)
+        self.assertGreater(sharp_colors[pavement], 4000)
+        self.assertGreater(sharp_colors[pavement], fallback_colors.get(pavement, 0))
+        after = scene.roads(1, 0, scale, radius, include_terrain=True, grid_spacing=10)
+        dx = round((after.layer.left - roads.layer.left) * roads.layer.pixels_per_metre)
+        side = roads.layer.image.width
+        self.assertEqual(roads.layer.image.crop((dx, 0, side, side)).tobytes(),
+                         after.layer.image.crop((0, 0, side - dx, side)).tobytes())
 
     def test_map_cache_reads_in_chunks_and_rejects_oversized_data(self):
         obj = {"name": "Fixture", "roads": [[[], 1]], "points": [], "terrain": [], "runtime_roads": False}

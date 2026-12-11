@@ -1,7 +1,8 @@
 """Cached, world-aligned layers for the native desktop minimap canvas."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, lru_cache
 import math
 from threading import local
 
@@ -64,15 +65,16 @@ class Layer:
         left, bottom, right, top = self.coverage
         return left <= x + width and right >= x - width and bottom <= y + height and top >= y - height
 
-    def project(self, size, x, y, scale, angle):
+    def project(self, size, x, y, scale, angle, resampling=Image.Resampling.BILINEAR):
         w, h = size
         cosine = math.cos(angle) * self.pixels_per_metre / scale
         sine = math.sin(angle) * self.pixels_per_metre / scale
         offset_x = (x - self.left) * self.pixels_per_metre - cosine * w / 2 + sine * h / 2
         offset_y = (self.top - y) * self.pixels_per_metre - sine * w / 2 - cosine * h / 2
-        return self.image.transform(size, Image.Transform.AFFINE,
-                                    (cosine, -sine, offset_x, sine, cosine, offset_y),
-                                    Image.Resampling.BILINEAR).convert("RGBA")
+        patch = self.image.transform(size, Image.Transform.AFFINE,
+                                     (cosine, -sine, offset_x, sine, cosine, offset_y),
+                                     resampling)
+        return patch.convert("RGBA") if patch.mode == "RGBa" else patch
 
     def paint_north_up(self, target, x, y, scale):
         # Resize just the visible part of a world-aligned layer. The generic
@@ -203,6 +205,7 @@ class RoadRaster:
     draw_radius: float
     allowed_movement: float
     includes_terrain: bool = False
+    grid_spacing: int | float | None = None
 
     def contains(self, x, y, radius):
         return max(abs(self.x - x), abs(self.y - y)) + radius <= self.draw_radius
@@ -211,18 +214,22 @@ class RoadRaster:
 class MapLayers:
     CELL = 256
     DRIVING_SIDE = 3072
+    TILE_SIDE = 512
+    TILE_COUNT = 28
 
     def __init__(self, level, *, preview_only=False):
         self.level = level
         self.preview_only = preview_only
         self.driving_layer = None
+        self.driving_tiles = OrderedDict()
+        self.driving_tile_settings = None
         bounds = [sample[0] for sample in level.terrain]
         self.terrain = []
         for index, sample in enumerate(level.terrain):
             layer = terrain_layer(sample, bounds[:index] + bounds[index + 1:])
             if layer:
                 self.terrain.append(layer)
-        self.cells, self.long, self.segments = {}, [], []
+        self.cells, self.long, self.segments, self.segment_bounds = {}, [], [], []
         min_x = min_y = math.inf
         max_x = max_y = -math.inf
         for nodes, grip in level.roads:
@@ -233,6 +240,7 @@ class MapLayers:
                 self.segments.append(segment)
                 xa, xb = min(left[3], left[5], right[3], right[5]), max(left[3], left[5], right[3], right[5])
                 ya, yb = min(left[4], left[6], right[4], right[6]), max(left[4], left[6], right[4], right[6])
+                self.segment_bounds.append((xa, ya, xb, yb))
                 min_x, max_x = min(min_x, xa), max(max_x, xb)
                 min_y, max_y = min(min_y, ya), max(max_y, yb)
                 x1, x2, y1, y2 = (math.floor(v / self.CELL) for v in (xa, xb, ya, yb))
@@ -270,17 +278,40 @@ class MapLayers:
         except MemoryError:
             return  # Regional tiles remain available if a whole-map image won't fit.
 
-    def roads(self, x, y, scale, radius, *, include_terrain=False):
+    def roads(self, x, y, scale, radius, *, include_terrain=False, grid_spacing=None):
         # Reuse this north-up image as the vehicle moves and the camera orbits.
+        if grid_spacing is not None:
+            return self.driving_roads(x, y, scale, radius, grid_spacing)
         movement = max(60, radius * 0.28)
         extent = radius + movement + 12
         density = min(3 * scale, 1024 / extent)
         side = min(2048, max(4, math.ceil(2 * extent * density)))
         density = side / (2 * extent)
+        includes_terrain = bool(include_terrain and self.terrain)
         image = Image.new("RGBA", (side, side))
+        left, top = x - extent, y + extent
+        ids = self.road_ids(left, y - extent, x + extent, top)
+        outline_width = max(1, round(1.15 * density / scale))
+        center_width = max(1, round(density / scale))
+        self.paint_roads(image, ids, left, top, density, outline_width, center_width)
+        # Filter the supersampled roads once when the cache is built. Rotation
+        # can then use the cheaper bilinear transform on each displayed frame.
+        display_side = min(side, max(4, math.ceil(3.5 * extent * scale)))
+        if display_side < side:
+            image = image.convert("RGBa").resize((display_side, display_side), Image.Resampling.LANCZOS)
+            density = display_side / (2 * extent)
+        if includes_terrain:
+            ground = Image.new("RGBA", image.size)
+            for terrain in self.terrain:
+                terrain.paint_north_up(ground, x, y, density)
+            ground.alpha_composite(image.convert("RGBA"))
+            image = ground
+        return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement, includes_terrain)
+
+    def road_ids(self, left, bottom, right, top):
         ids = set(self.long)
-        first_x, last_x = math.floor((x - extent) / self.CELL), math.floor((x + extent) / self.CELL)
-        first_y, last_y = math.floor((y - extent) / self.CELL), math.floor((y + extent) / self.CELL)
+        first_x, last_x = math.floor(left / self.CELL), math.floor(right / self.CELL)
+        first_y, last_y = math.floor(bottom / self.CELL), math.floor(top / self.CELL)
         if (last_x - first_x + 1) * (last_y - first_y + 1) <= len(self.cells):
             for ix in range(first_x, last_x + 1):
                 for iy in range(first_y, last_y + 1):
@@ -289,24 +320,58 @@ class MapLayers:
             for (ix, iy), segments in self.cells.items():
                 if first_x <= ix <= last_x and first_y <= iy <= last_y:
                     ids.update(segments)
-        left, top = x - extent, y + extent
-        outline_width = max(1, round(1.15 * density / scale))
-        center_width = max(1, round(density / scale))
-        self.paint_roads(image, sorted(ids), left, top, density, outline_width, center_width)
-        # Filter the supersampled roads once when the cache is built. Rotation
-        # can then use the cheaper bilinear transform on each displayed frame.
-        display_side = min(side, max(4, math.ceil(3.5 * extent * scale)))
-        if display_side < side:
-            image = image.convert("RGBa").resize((display_side, display_side), Image.Resampling.LANCZOS)
-            density = display_side / (2 * extent)
-        includes_terrain = bool(include_terrain and self.terrain)
-        if includes_terrain:
-            ground = Image.new("RGBA", image.size)
-            for terrain in self.terrain:
-                terrain.paint_north_up(ground, x, y, density)
-            ground.alpha_composite(image.convert("RGBA"))
-            image = ground
-        return RoadRaster(Layer(image, left, top, density), x, y, scale, extent, movement, includes_terrain)
+        return sorted(i for i in ids if (
+            self.segment_bounds[i][0] <= right and self.segment_bounds[i][2] >= left
+            and self.segment_bounds[i][1] <= top and self.segment_bounds[i][3] >= bottom))
+
+    def driving_roads(self, x, y, scale, radius, spacing):
+        # Leave room to move while the next region loads. Align its tiles to a
+        # world pixel grid so overlapping requests reuse the same pixels.
+        movement = min(max(96, radius * 0.45), max(16, 1024 / scale - radius - 12))
+        extent = radius + movement + 12
+        side = min(2048, math.ceil(2 * extent * 1.5 * scale))
+        density = side / (2 * extent)
+        settings = density, scale, spacing
+        if settings != self.driving_tile_settings:
+            self.driving_tiles.clear()
+            self.driving_tile_settings = settings
+        image = Image.new("RGB", (side, side))
+        left, top = round((x - extent) * density), round((-y - extent) * density)
+        span = self.TILE_SIDE
+        for row in range(top // span, (top + side - 1) // span + 1):
+            for column in range(left // span, (left + side - 1) // span + 1):
+                key = column, row
+                tile = self.driving_tiles.get(key)
+                if tile is None:
+                    tile = self.paint_driving_tile(column, row, density, scale, spacing)
+                    self.driving_tiles[key] = tile
+                    if len(self.driving_tiles) > self.TILE_COUNT:
+                        self.driving_tiles.popitem(last=False)
+                else:
+                    self.driving_tiles.move_to_end(key)
+                image.paste(tile, (column * span - left, row * span - top))
+        world_left, world_top = left / density, -top / density
+        layer = Layer(image, world_left, world_top, density)
+        return RoadRaster(layer, world_left + extent, world_top - extent, scale, extent, movement * 0.65,
+                          bool(self.terrain), spacing)
+
+    def paint_driving_tile(self, column, row, density, scale, spacing):
+        # Filter with an overlapping edge so a road crossing two tiles stays continuous.
+        pad = 3
+        span = self.TILE_SIDE
+        side = span + 2 * pad
+        left, top = (column * span - pad) / density, -(row * span - pad) / density
+        extent = side / (2 * density)
+        x, y = left + extent, top - extent
+        image = Image.new("RGB", (side, side), PAPER)
+        width = max(1, round(density / scale))
+        paint_grid(image, x, y, density, 0, spacing, width)
+        for terrain in self.terrain:
+            if terrain.covers_view(x, y, extent, extent):
+                terrain.paint_north_up(image, x, y, density)
+        ids = self.road_ids(left, y - extent, x + extent, top)
+        self.paint_roads(image, ids, left, top, density, max(1, round(1.15 * density / scale)), width)
+        return image.filter(ImageFilter.BoxBlur(0.5)).crop((pad, pad, span + pad, span + pad))
 
     def paint_roads(self, image, ids, left, top, density, outline_width, center_width):
         canvas = ImageDraw.Draw(image)
@@ -460,7 +525,7 @@ class DrivingViewport:
 
     def needs_frame(self, offset, rotation):
         turn = abs(math.remainder(rotation - self.rotation, math.tau))
-        return max(map(abs, offset)) >= self.padding / 3 or turn * math.hypot(*self.size) / 2 >= 5
+        return max(map(abs, offset)) >= self.padding / 2 or turn * math.hypot(*self.size) / 2 >= 7
 
     def placement(self, offset):
         dx, dy = offset
@@ -528,27 +593,43 @@ class DrivingNavigation:
             canvas.coords(self.speed_text, width - 43, height - 22)
 
 
-def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque):
-    w, h = size
-    scale = min(size) / (zoom * 2)
-    at = map_projection(size, x, y, scale, rotation)
-    map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
-    draw = ImageDraw.Draw(map_image)
-    spacing = 10 ** math.floor(math.log10(zoom / 2))
-    radius = math.hypot(w, h) / (2 * scale)
+def grid_spacing_for(zoom):
+    return 10 ** math.floor(math.log10(zoom / 2))
+
+
+def paint_grid(image, x, y, scale, rotation, spacing, width=1):
+    at = map_projection(image.size, x, y, scale, rotation)
+    draw = ImageDraw.Draw(image)
+    radius = math.hypot(*image.size) / (2 * scale)
     for xi in range(math.floor((x - radius) / spacing), math.ceil((x + radius) / spacing)):
         wx = xi * spacing
-        draw.line((at(wx, y - radius), at(wx, y + radius)), fill="#1e2e3c")
+        draw.line((at(wx, y - radius), at(wx, y + radius)), fill="#1e2e3c", width=width)
     for yi in range(math.floor((y - radius) / spacing), math.ceil((y + radius) / spacing)):
         wy = yi * spacing
-        draw.line((at(x - radius, wy), at(x + radius, wy)), fill="#1e2e3c")
+        draw.line((at(x - radius, wy), at(x + radius, wy)), fill="#1e2e3c", width=width)
+
+
+def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque):
+    scale = min(size) / (zoom * 2)
+    spacing = grid_spacing_for(zoom)
+    radius = math.hypot(*size) / (2 * scale)
+    cached_view = roads and roads.contains(x, y, radius)
+    if (opaque and cached_view and not map_preview and roads.grid_spacing == spacing
+            and roads.layer.pixels_per_metre >= scale * 0.999):
+        # One native-size sample from an already composited map. No temporary
+        # alpha buffers, per-frame ground blending, or low-resolution upscale.
+        sampling = (Image.Resampling.NEAREST if roads.layer.pixels_per_metre >= scale * 1.15
+                    else Image.Resampling.BILINEAR)
+        return roads.layer.project(size, x, y, scale, rotation, sampling)
+    map_image = Image.new("RGB" if opaque else "RGBA", size, PAPER)
+    paint_grid(map_image, x, y, scale, rotation, spacing)
     driving_layer = scene.driving_layer if scene is not None and not map_preview else None
     if driving_layer is not None:
         layers = (driving_layer,)
     else:
-        cached_view = roads and roads.contains(x, y, radius)
-        layers = list(scene.terrain) if scene is not None and not (cached_view and roads.includes_terrain) else []
-        if cached_view:
+        use_roads = cached_view and roads.grid_spacing is None
+        layers = list(scene.terrain) if scene is not None and not (use_roads and roads.includes_terrain) else []
+        if use_roads:
             layers.append(roads.layer)
     for layer in layers:
         if not rotation:
@@ -562,9 +643,20 @@ def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
     return map_image
 
 
+@lru_cache(maxsize=256)
+def location_label(name):
+    font = map_font()
+    width = int(font.getlength(name)) + 8
+    chip = Image.new("RGBA", (width + 1, 15))
+    draw = ImageDraw.Draw(chip)
+    draw.rounded_rectangle((0, 0, width, 14), radius=2, fill=theme.SURFACE)
+    draw.text((4, 1), name, font=font, fill=theme.TEXT)
+    return chip
+
+
 def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
              saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False,
-             backdrop_limit=None):
+             compact_route=False):
     w, h = size
     if pose is None and center is None:
         return Image.new("RGB" if opaque else "RGBA", size, PAPER)
@@ -572,14 +664,7 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
     scale = min(size) / (zoom * 2)
     at = map_projection(size, x, y, scale, rotation)
     cx, cy = w / 2, h / 2
-    raster_size = size
-    if backdrop_limit is not None and w * h > backdrop_limit:
-        ratio = math.sqrt(backdrop_limit / (w * h))
-        # Keep the same world center and zoom when drawing a smaller backdrop.
-        raster_size = max(1, round(w * ratio)), max(1, round(h * ratio))
-    map_image = draw_backdrop(raster_size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
-    if raster_size != size:
-        map_image = map_image.resize(size, Image.Resampling.BILINEAR)
+    map_image = draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque)
     draw = ImageDraw.Draw(map_image)
     font = map_font()
     for old, new in zip(trail, list(trail)[1:]):
@@ -592,18 +677,20 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
             if not (12 < px < w - 12 and 16 < py < h - 16) or math.hypot(px - cx, py - cy) < 24:
                 continue
             draw.polygon(((px, py-4), (px+4, py), (px, py+4), (px-4, py)), fill="#eadab6")
-            name = name[:28]
-            label_width = int(font.getlength(name)) + 8
+            label = location_label(name[:28])
+            label_width = label.width - 1
             tx, ty = min(px + 6, w - label_width - 4), py - 7
             if any(abs(tx - lx) < label_width + 20 and abs(ty - ly) < 17 for lx, ly in labels):
                 continue
             labels.append((tx, ty))
-            draw.rounded_rectangle((tx, ty, tx + label_width, ty + 14), radius=2, fill=theme.SURFACE)
-            draw.text((tx + 4, ty + 1), name, font=font, fill=theme.TEXT)
+            if opaque:
+                map_image.paste(label, (int(tx), int(ty)), label)
+            else:
+                map_image.alpha_composite(label, (int(tx), int(ty)))
     if route:
         radius = (math.hypot(w, h) / 2 + 8) / scale
         draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint,
-                   bounds=(x - radius, y - radius, x + radius, y + radius), compact=backdrop_limit is not None)
+                   bounds=(x - radius, y - radius, x + radius, y + radius), compact=compact_route)
     if pose:
         px, py = at(pose.x, pose.y)
         arrow = vehicle_arrow(px, py, pose.heading - rotation)

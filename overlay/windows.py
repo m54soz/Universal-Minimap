@@ -27,6 +27,15 @@ POSITION_WITHOUT_ACTIVATING = 0x0213  # SWP_NOOWNERZORDER | SWP_NOACTIVATE | SWP
 SHOW_WITHOUT_ACTIVATING = POSITION_WITHOUT_ACTIVATING | 0x0040  # SWP_SHOWWINDOW
 EVENT_SYSTEM_FOREGROUND = 3
 OVERLAY_TITLE = "Universal Minimap Overlay"
+THREAD_PRIORITY_BELOW_NORMAL = -1
+
+
+def lower_worker_priority():
+    if sys.platform == "win32":
+        kernel = c.WinDLL("kernel32", use_last_error=True)
+        kernel.GetCurrentThread.restype = w.HANDLE
+        kernel.SetThreadPriority.argtypes = (w.HANDLE, c.c_int)
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
 
 
 def valid_geometry(value):

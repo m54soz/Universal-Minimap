@@ -37,7 +37,7 @@ from relay_sync import RelaySync
 from relay_upload import read_linked_account, read_sync_key, set_offline_mode
 from tooltips import tooltip
 import ui_theme as theme
-from windows import OVERLAY_TITLE, WindowPlacement, ZoomKeys, overlay_running, valid_geometry
+from windows import OVERLAY_TITLE, WindowPlacement, ZoomKeys, lower_worker_priority, overlay_running, valid_geometry
 
 
 BG = theme.MAP_BG
@@ -45,9 +45,9 @@ HEADER = theme.SURFACE
 TEXT = theme.TEXT
 SUBTLE = theme.MUTED
 APP_UPDATE_INTERVAL = 5 * 60
-DRIVING_BACKDROP_PIXELS = 110_000
-DRIVING_BACKDROP_MIN = 42_000
-DRIVING_FRAME_INTERVAL = 1 / 45
+DRIVING_FRAME_INTERVAL = 1 / 36
+DRIVING_LARGE_FRAME_INTERVAL = 1 / 24
+DRIVING_PIXELS_PER_SECOND = 10_500_000
 
 
 def find_game():
@@ -165,12 +165,6 @@ def runtime_layers(api, level, existing):
     return scene
 
 
-def timed_hud_frame(draw_map, *args, **kwargs):
-    started = time.perf_counter()
-    image = draw_map(*args, **kwargs)
-    return image, time.perf_counter() - started
-
-
 def prepare_app_update(build, session):
     asset = find_update(build)
     if asset is None:
@@ -252,7 +246,7 @@ class Overlay:
         self.relay_job = None
         self.relay_joined = {}
         self.next_relay_check = 0.0
-        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map")
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map", initializer=lower_worker_priority)
         self.hud_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="map-frame")
         self.camera_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera")
         self.menu_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="menu") if self.camera else None
@@ -295,8 +289,7 @@ class Overlay:
         self.driving_frame = None
         self.image_position = (0, 0)
         self.photos = self.back_photo = None
-        self.backdrop_limit = DRIVING_BACKDROP_PIXELS
-        self.light_frames = 0
+        self.next_road_request = 0.0
         self.start = time.monotonic()
         self.failure = ""
 
@@ -838,28 +831,37 @@ class Overlay:
             scene, job = self.road_job
             self.road_job = None
             if scene is self.scene:
-                result = job.result()
-                if scale == result.scale:
+                try:
+                    result = job.result()
+                except (OSError, MemoryError, ValueError):
+                    self.next_road_request = now + 1.0
+                else:
                     self.roads = result
                     self.invalidate()
         if self.map_preview or self.keys.visible is False:
             return  # Reuse the current HUD raster when the window becomes visible again.
         center, _ = self.map_viewport()
-        if not self.scene or not self.scene.segments or (not self.pose and center is None) or self.road_job:
+        if (not self.scene or not self.scene.segments or (not self.pose and center is None) or self.road_job
+                or now < self.next_road_request):
             return
-        if self.scene.driving_layer is not None and center is None:
+        driving = center is None
+        atlas = self.scene.driving_layer
+        if driving and atlas is not None and atlas.pixels_per_metre >= scale:
             return
-        from render import DRIVING_PADDING
+        from render import DRIVING_PADDING, grid_spacing_for
 
         x, y = center or (self.pose.x, self.pose.y)
-        margin = 2 * DRIVING_PADDING if center is None else 0
+        margin = 2 * DRIVING_PADDING if driving else 0
         radius = math.hypot(width + margin, height + margin) / (2 * scale)
-        if (self.roads and self.roads.scale == scale
+        grid = grid_spacing_for((min(width, height) + margin) / (2 * scale)) if driving else None
+        matching = self.roads and self.roads.grid_spacing == grid and (
+            self.roads.layer.pixels_per_metre >= scale * 0.999 if driving else self.roads.scale == scale)
+        if (matching
                 and max(abs(self.roads.x - x), abs(self.roads.y - y)) < self.roads.allowed_movement
                 and self.roads.contains(x, y, radius)):
             return
         self.road_job = self.scene, self.worker.submit(self.scene.roads, x, y, scale, radius,
-                                                       include_terrain=True)
+                                                       include_terrain=True, grid_spacing=grid)
 
     def tick(self):
         now = time.monotonic()
@@ -1111,7 +1113,7 @@ class Overlay:
             scale = min(width, height) / (zoom_range * 2)
             x, y = center
             radius = math.hypot(width, height) / (2 * scale)
-            if roads and (roads.scale != scale or not roads.contains(x, y, radius)):
+            if roads and (roads.grid_spacing is not None or roads.scale != scale or not roads.contains(x, y, radius)):
                 roads = None
             half_width, half_height = width / (2 * scale), height / (2 * scale)
             terrain = self.scene.terrain if self.scene else ()
@@ -1131,12 +1133,12 @@ class Overlay:
             self.frame_job = None
             if previous == scope and not self.redraw:
                 try:
-                    result, elapsed = job.result()
+                    result = job.result()
                 except (ValueError, OSError, MemoryError):
                     self.frame_key = None
                     self.next_render = now + 0.25
                     return
-                self.present_hud_frame(result, elapsed)
+                self.present_hud_frame(result)
                 self.driving_frame = (scope, view) if view is not None else None
                 self.canvas.itemconfigure(self.image, state="normal")
                 if view is None:
@@ -1165,16 +1167,20 @@ class Overlay:
         if key == self.frame_key and not self.redraw and not moved:
             return
         self.frame_key, self.redraw = key, False
-        self.next_render = now + DRIVING_FRAME_INTERVAL
         from render import DrivingViewport
 
         view = DrivingViewport((width, height), (pose.x, pose.y), scale, rotation) if driving else None
+        interval = DRIVING_FRAME_INTERVAL
+        if view:
+            pixels = math.prod(view.raster_size)
+            interval = max(interval, min(DRIVING_LARGE_FRAME_INTERVAL, pixels / DRIVING_PIXELS_PER_SECOND))
+        self.next_render = now + interval
         self.frame_job = scope, self.hud_worker.submit(
-            timed_hud_frame, self.draw_map, view.raster_size if view else (width, height), None if view else pose,
+            self.draw_map, view.raster_size if view else (width, height), None if view else pose,
             rotation, view.raster_zoom if view else zoom_range, self.scene, roads,
             () if previewing else tuple(self.trail), center=view.center if view else center, route=drawing_route,
             drift_guide=self.drift_guidance and not browsing, saved_route=saved_route,
-            map_preview=previewing, navigation=not driving, opaque=True, backdrop_limit=self.backdrop_limit,
+            map_preview=previewing, navigation=not driving, opaque=True, compact_route=driving,
         ), view
         camera_label = "CAMERA UP" if camera_linked else "CAMERA OFF" if self.camera_online_block else "CAMERA WAIT"
         direction = {"camera": camera_label, "vehicle": "VEHICLE UP", "north": "NORTH UP"}[orientation]
@@ -1226,7 +1232,7 @@ class Overlay:
             self.canvas.coords(self.image, *position)
             self.image_position = position
 
-    def present_hud_frame(self, image, elapsed):
+    def present_hud_frame(self, image):
         # Tk can paste slowly into a displayed image. Reuse the offscreen buffer.
         photo = self.back_photo
         if photo is not None and (photo.width(), photo.height()) == image.size:
@@ -1235,16 +1241,6 @@ class Overlay:
             photo = self.photo_type(image, master=self.root)
         self.canvas.itemconfigure(self.image, image=photo)
         self.photos, self.back_photo = photo, self.photos
-        if elapsed > 0.013:
-            self.backdrop_limit = max(DRIVING_BACKDROP_MIN, int(self.backdrop_limit * 0.8))
-            self.light_frames = 0
-        elif elapsed < 0.008:
-            self.light_frames += 1
-            if self.light_frames >= 24:
-                self.backdrop_limit = min(DRIVING_BACKDROP_PIXELS, int(self.backdrop_limit * 1.15))
-                self.light_frames = 0
-        else:
-            self.light_frames = 0
 
     def capture(self):
         drafts = dict(self.off_map_drafts)
