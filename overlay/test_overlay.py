@@ -47,7 +47,7 @@ from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, dow
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
 from PIL import Image, ImageColor, ImageDraw
-from render import Layer, MapLayers, draw_backdrop, draw_map, draw_route, terrain_layer
+from render import DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, map_projection, terrain_layer
 from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
 import ui_theme as theme
 
@@ -67,6 +67,9 @@ class OverlayTests(unittest.TestCase):
         overlay.pose = Pose(0, 0, 0, 100, 0)
         overlay.map_viewport = Mock(return_value=(None, 160))
         overlay.frame_job = overlay.frame_key = overlay.hud_chrome = None
+        overlay.driving_frame = None
+        overlay.image_position = (0, 0)
+        overlay.navigation = Mock()
         overlay.redraw = True
         overlay.next_render = overlay.last_render = 0
         overlay.draw_map = Mock()
@@ -77,24 +80,47 @@ class OverlayTests(unittest.TestCase):
         overlay.canvas = Mock()
         overlay.image, overlay.message = 9, 10
         overlay.direction, overlay.title, overlay.dot, overlay.status = (Mock() for _ in range(4))
-        first, second, third = Future(), Future(), Future()
+        first, second = Future(), Future()
         overlay.hud_worker = Mock()
-        overlay.hud_worker.submit.side_effect = (first, second, third)
+        overlay.hud_worker.submit.side_effect = (first, second)
         overlay.render(350, 300, 1)
-        overlay.pose = Pose(12, 0, 0, 100, 0)
+        overlay.pose = Pose(11, 0, 0, 100, 0)
         overlay.render(350, 300, 1.04)
         self.assertEqual(overlay.hud_worker.submit.call_count, 1)
 
         first.set_result(("first frame", 0.006))
         overlay.render(350, 300, 1.05)
         overlay.photo_type.assert_called_once_with("first frame", master=overlay.root)
-        self.assertIs(overlay.hud_worker.submit.call_args.args[3], overlay.pose)
+        self.assertEqual(overlay.hud_worker.submit.call_count, 1)
+        self.assertEqual(overlay.image_position, (-46, -36))
+        self.assertIs(overlay.navigation.draw.call_args.args[2], overlay.pose)
+
+        overlay.pose = Pose(17, 0, 0, 100, 0)
+        overlay.render(350, 300, 1.10)
+        self.assertEqual(overlay.hud_worker.submit.call_count, 2)
+        self.assertEqual(overlay.hud_worker.submit.call_args.kwargs["center"], (17, 0))
+        overlay.pose = Pose(23, 0, 0, 100, 0)
+        overlay.render(350, 300, 1.13)
+        self.assertEqual(overlay.hud_worker.submit.call_count, 2)
+        self.assertEqual(overlay.image_position, (-58, -36))
 
         second.set_result(("frame from old zoom", 0.006))
         overlay.map_viewport.return_value = (None, 120)
-        overlay.render(350, 300, 1.10)
+        overlay.hud_worker.submit.side_effect = None
+        overlay.render(350, 300, 1.15)
         self.assertEqual(overlay.photo_type.call_count, 1)
-        self.assertEqual(overlay.hud_worker.submit.call_args.args[5], 120)
+        self.assertEqual(overlay.hud_worker.submit.call_args.args[5], 148.8)
+
+    def test_scrolling_hud_keeps_car_aligned_with_the_map_when_the_margin_runs_out(self):
+        view = DrivingViewport((300, 250), (10, 20), 2, math.pi / 2)
+        project = map_projection(view.raster_size, *view.center, view.scale, view.rotation)
+        for pose in (Pose(11, 25, 0, 40, 0), Pose(30, 65, 0, 40, 0)):
+            image, player = view.placement(view.player_offset(pose))
+            self.assertLessEqual(image[0], 0)
+            self.assertGreaterEqual(image[0] + view.raster_size[0], view.size[0])
+            self.assertLessEqual(image[1], 0)
+            self.assertGreaterEqual(image[1] + view.raster_size[1], view.size[1])
+            self.assertEqual(player, tuple(a + b for a, b in zip(image, project(pose.x, pose.y))))
 
     def test_driving_backdrop_caps_pixel_work_and_draws_marker_at_window_resolution(self):
         pose = Pose(40, -12, 0, 90, 0)

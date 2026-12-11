@@ -15,6 +15,7 @@ ROAD_EDGE = ImageColor.getcolor(theme.BG, "RGBA")
 PAVED_ROAD = (166, 184, 187, 255)
 DIRT_ROAD = (176, 155, 118, 255)
 TRAIL_ROAD = (132, 117, 97, 255)
+DRIVING_PADDING = 36
 _fonts = local()
 
 
@@ -433,6 +434,98 @@ def map_projection(size, x, y, scale, rotation):
         return cx + dx * cosine - dy * sine, cy - dx * sine - dy * cosine
 
     return at
+
+
+@dataclass(frozen=True)
+class DrivingViewport:
+    size: tuple
+    center: tuple
+    scale: float
+    rotation: float
+    padding: int = DRIVING_PADDING
+
+    @property
+    def raster_size(self):
+        return tuple(span + 2 * self.padding for span in self.size)
+
+    @property
+    def raster_zoom(self):
+        return min(self.raster_size) / (2 * self.scale)
+
+    def player_offset(self, pose):
+        dx = (pose.x - self.center[0]) * self.scale
+        dy = (pose.y - self.center[1]) * self.scale
+        cosine, sine = math.cos(self.rotation), math.sin(self.rotation)
+        return dx * cosine - dy * sine, -dx * sine - dy * cosine
+
+    def needs_frame(self, offset, rotation):
+        turn = abs(math.remainder(rotation - self.rotation, math.tau))
+        return max(map(abs, offset)) >= self.padding / 3 or turn * math.hypot(*self.size) / 2 >= 5
+
+    def placement(self, offset):
+        dx, dy = offset
+        sx = round(min(self.padding, max(-self.padding, dx)))
+        sy = round(min(self.padding, max(-self.padding, dy)))
+        width, height = self.size
+        return (-self.padding - sx, -self.padding - sy), (width / 2 + dx - sx, height / 2 + dy - sy)
+
+
+class DrivingNavigation:
+    """Keep player position and readouts independent of the scrolling bitmap."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.tag = "driving-navigation"
+        hidden = dict(tags=(self.tag,), state="hidden")
+        self.arrow = canvas.create_polygon((0, 0, 0, 0, 0, 0), fill=theme.ACCENT, outline=theme.BG, width=2, **hidden)
+        self.compass = canvas.create_oval(0, 0, 0, 0, fill=theme.BG, outline=theme.EDGE, **hidden)
+        self.north = canvas.create_text(0, 0, text="N", fill=theme.TEXT, font=(theme.FONT, 8), **hidden)
+        self.scale_bg = canvas.create_rectangle(0, 0, 0, 0, fill=theme.BG, outline=theme.DIVIDER, **hidden)
+        self.scale_text = canvas.create_text(0, 0, anchor="nw", fill=theme.TEXT, font=(theme.FONT, 8), **hidden)
+        self.scale_line = canvas.create_line(0, 0, 0, 0, fill=theme.MUTED, width=2, **hidden)
+        self.speed_bg = canvas.create_rectangle(0, 0, 0, 0, fill=theme.BG, outline=theme.DIVIDER, **hidden)
+        self.speed_text = canvas.create_text(0, 0, fill=theme.TEXT, font=(theme.FONT, 8), **hidden)
+        self.visible = False
+        self.readouts = self.heading = self.marker = self.speed = None
+
+    def hide(self):
+        if self.visible:
+            self.visible = False
+            self.canvas.itemconfigure(self.tag, state="hidden")
+
+    def draw(self, view, player, pose):
+        canvas = self.canvas
+        if not self.visible:
+            self.visible = True
+            canvas.itemconfigure(self.tag, state="normal")
+        marker = round(player[0], 1), round(player[1], 1), round(pose.heading - view.rotation, 3)
+        if marker != self.marker:
+            self.marker = marker
+            canvas.coords(self.arrow, *(coord for pair in vehicle_arrow(*marker) for coord in pair))
+        speed = round(pose.speed * 2.236936)
+        if speed != self.speed:
+            self.speed = speed
+            canvas.itemconfigure(self.speed_text, text=f"{speed} mph")
+        width, height = view.size
+        heading = view.size, view.rotation
+        if heading != self.heading:
+            self.heading = heading
+            radius = max(12, min(view.size) / 2 - 47)
+            nx = width / 2 - math.sin(view.rotation) * radius
+            ny = height / 2 - math.cos(view.rotation) * radius
+            canvas.coords(self.compass, nx - 9, ny - 9, nx + 9, ny + 9)
+            canvas.coords(self.north, nx, ny)
+        readouts = view.size, view.scale
+        if readouts != self.readouts:
+            self.readouts = readouts
+            label, bar = map_scale_bar(width, view.scale)
+            canvas.coords(self.scale_text, 15, height - 33)
+            canvas.itemconfigure(self.scale_text, text=label)
+            left, _, right, _ = canvas.bbox(self.scale_text)
+            canvas.coords(self.scale_bg, 8, height - 36, 22 + max(right - left, bar), height - 8)
+            canvas.coords(self.scale_line, 15, height - 14, 15 + bar, height - 14)
+            canvas.coords(self.speed_bg, width - 78, height - 36, width - 8, height - 8)
+            canvas.coords(self.speed_text, width - 43, height - 22)
 
 
 def draw_backdrop(size, x, y, rotation, zoom, scene, roads, map_preview, opaque):

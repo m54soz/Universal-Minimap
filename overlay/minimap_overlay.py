@@ -206,7 +206,7 @@ def show_overlay_window(root, keys, passive):
 class Overlay:
     def __init__(self, root, args, state=None, *, relay_access=None, update_session=None):
         from PIL import ImageTk
-        from render import draw_map
+        from render import DrivingNavigation, draw_map
 
         self.root = root
         self.args = args
@@ -292,6 +292,8 @@ class Overlay:
         self.redraw = True
         self.frame_key = None
         self.frame_job = self.hud_chrome = None
+        self.driving_frame = None
+        self.image_position = (0, 0)
         self.photos = self.back_photo = None
         self.backdrop_limit = DRIVING_BACKDROP_PIXELS
         self.light_frames = 0
@@ -343,6 +345,7 @@ class Overlay:
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
         self.canvas.pack(side="top", fill="both", expand=True)
         self.image = self.canvas.create_image(0, 0, anchor="nw")
+        self.navigation = DrivingNavigation(self.canvas)
         self.message = self.canvas.create_text(180, 140, fill=theme.MUTED, justify="center", font=(theme.FONT, 10))
         actions = tk.Frame(self.canvas, bg=theme.BG, padx=2, pady=2)
         if self.relay:
@@ -846,8 +849,11 @@ class Overlay:
             return
         if self.scene.driving_layer is not None and center is None:
             return
+        from render import DRIVING_PADDING
+
         x, y = center or (self.pose.x, self.pose.y)
-        radius = math.hypot(width, height) / (2 * scale)
+        margin = 2 * DRIVING_PADDING if center is None else 0
+        radius = math.hypot(width + margin, height + margin) / (2 * scale)
         if (self.roads and self.roads.scale == scale
                 and max(abs(self.roads.x - x), abs(self.roads.y - y)) < self.roads.allowed_movement
                 and self.roads.contains(x, y, radius)):
@@ -861,8 +867,11 @@ class Overlay:
         live_preview = preview and preview.tracks_player and preview.keys.visible is not False
         delay = 16 if self.keys.visible is not False or live_preview else 50
         remaining = self.next_render - now
-        if delay == 16 and not self.map_preview and 0 < remaining < 0.016:
-            delay = max(8, math.ceil(remaining * 1000))
+        if delay == 16 and not preview:
+            if self.pose:
+                delay = 12
+            if 0 < remaining < delay / 1000:
+                delay = max(8, math.ceil(remaining * 1000))
         self.tick_timer = self.root.after(delay, self.tick)
         level = self.args.level or self.log.level
         if self.args.demo and not level:
@@ -1078,10 +1087,6 @@ class Overlay:
         return self.arrow_worker.submit(self.camera.teleport_to_start, level, position, heading, still_allowed)
 
     def render(self, width, height, now):
-        if self.frame_job is not None and not self.frame_job[1].done():
-            return
-        if self.frame_job is None and now < self.next_render:
-            return
         orientation = self.orientation
         if orientation == "camera" and self.camera is None and not self.args.demo:
             orientation = "vehicle"
@@ -1117,11 +1122,12 @@ class Overlay:
         camera_issue = self.camera.camera_issue if self.camera else ""
         pose = None if previewing else self.pose
         scale = min(width, height) / (zoom_range * 2)
+        driving = pose is not None and center is None
         drawing_route = None if backdrop_status == "Loading map around the route…" else route
         scope = (self.level, id(self.scene), id(roads), width, height, orientation, center, zoom_range,
                  id(drawing_route), self.drift_guidance, browsing, pose is not None)
-        if self.frame_job is not None:
-            previous, job = self.frame_job
+        if self.frame_job is not None and self.frame_job[1].done():
+            previous, job, view = self.frame_job
             self.frame_job = None
             if previous == scope and not self.redraw:
                 try:
@@ -1131,26 +1137,45 @@ class Overlay:
                     self.next_render = now + 0.25
                     return
                 self.present_hud_frame(result, elapsed)
+                self.driving_frame = (scope, view) if view is not None else None
+                self.canvas.itemconfigure(self.image, state="normal")
+                if view is None:
+                    self.position_hud_image((0, 0))
                 self.last_render = now
-        if now < self.next_render:
+        view = offset = None
+        if driving and self.driving_frame is not None and self.driving_frame[0] == scope:
+            view = self.driving_frame[1]
+            offset = view.player_offset(pose)
+            position, player = view.placement(offset)
+            if max(map(abs, offset)) <= view.padding + min(view.size) / 3:
+                self.position_hud_image(position)
+                self.navigation.draw(view, player, pose)
+            else:
+                # A respawn or lost telemetry can jump beyond the prepared area.
+                self.canvas.itemconfigure(self.image, state="hidden")
+                self.navigation.hide()
+        else:
+            self.navigation.hide()
+        if self.frame_job is not None or now < self.next_render:
             return
-        # Key off displacement visible at the current zoom, rather than sensor jitter or Z alone.
-        pose_key = (round(pose.x * scale * 2), round(pose.y * scale * 2), round(pose.speed * 2.236936),
-                    round(math.remainder(pose.heading - rotation, math.tau) * 32)) if pose else None
-        rotation_key = round(math.remainder(rotation, math.tau) * math.hypot(width, height) / 2)
-        key = (pose_key, rotation_key, orientation, camera_linked, camera_issue, self.camera_online_block,
-               self.motion_settings, width, height, zoom_range, center, id(route), browsing, self.drift_guidance,
-               self.arrow_status, backdrop_status)
-        if key == self.frame_key and not self.redraw:
+        key = (scope, camera_linked, camera_issue, self.camera_online_block,
+               self.motion_settings, self.arrow_status, backdrop_status)
+        moved = driving and (view is None or view.needs_frame(offset, rotation)
+                             or (now - self.last_render > 0.2 and max(map(abs, offset)) > 1))
+        if key == self.frame_key and not self.redraw and not moved:
             return
         self.frame_key, self.redraw = key, False
         self.next_render = now + DRIVING_FRAME_INTERVAL
+        from render import DrivingViewport
+
+        view = DrivingViewport((width, height), (pose.x, pose.y), scale, rotation) if driving else None
         self.frame_job = scope, self.hud_worker.submit(
-            timed_hud_frame, self.draw_map, (width, height), pose, rotation, zoom_range, self.scene, roads,
-            () if previewing else tuple(self.trail), center=center, route=drawing_route,
+            timed_hud_frame, self.draw_map, view.raster_size if view else (width, height), None if view else pose,
+            rotation, view.raster_zoom if view else zoom_range, self.scene, roads,
+            () if previewing else tuple(self.trail), center=view.center if view else center, route=drawing_route,
             drift_guide=self.drift_guidance and not browsing, saved_route=saved_route,
-            map_preview=previewing, opaque=True, backdrop_limit=self.backdrop_limit,
-        )
+            map_preview=previewing, navigation=not driving, opaque=True, backdrop_limit=self.backdrop_limit,
+        ), view
         camera_label = "CAMERA UP" if camera_linked else "CAMERA OFF" if self.camera_online_block else "CAMERA WAIT"
         direction = {"camera": camera_label, "vehicle": "VEHICLE UP", "north": "NORTH UP"}[orientation]
         color = theme.ACCENT if self.pose else theme.DISABLED
@@ -1195,6 +1220,11 @@ class Overlay:
             self.status.configure(text=status)
             self.canvas.coords(self.message, width / 2, height / 2)
             self.hud_chrome = chrome
+
+    def position_hud_image(self, position):
+        if position != self.image_position:
+            self.canvas.coords(self.image, *position)
+            self.image_position = position
 
     def present_hud_frame(self, image, elapsed):
         # Tk can paste slowly into a displayed image. Reuse the offscreen buffer.
