@@ -8,6 +8,8 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+from app_updates import ACTIVE_BUNDLE, CORE_MODULES, RELEASE_FILE, read_build, read_bundle
+
 
 RELOAD_EXIT = 75
 SCAN_SECONDS = 0.5
@@ -132,6 +134,9 @@ class ReloadSession:
         self.state = self.directory / "state.json"
         self.snapshot_request = self.directory / "capture-session"
         self.snapshot = self.directory / "captured-session.json"
+        self.build = self.directory / RELEASE_FILE
+        self.app_update = self.directory / "app-update.zip"
+        self.update_error = self.directory / "app-update-error"
 
     def read(self):
         try:
@@ -145,8 +150,10 @@ class ReloadSession:
         temporary.write_text(json.dumps(state, allow_nan=False), encoding="utf-8")
         temporary.replace(target)
 
-    def start(self, snapshot, arguments):
+    def start(self, snapshot, arguments, build=None):
         self.ready.unlink(missing_ok=True)
+        if build is not None:
+            self.build.write_text(json.dumps(vars(build)), encoding="ascii")
         script = Path(snapshot.name) / "minimap_overlay.py"
         return subprocess.Popen([sys.executable, "-B", str(script), *arguments,
                                  "--reload-session", str(self.directory)], **background_process_options())
@@ -172,12 +179,33 @@ def supervise(folder, arguments, initial_state=None):
     arguments = ("--install-folder", str(folder), *arguments)
     with TemporaryDirectory(prefix="beamng-minimap-") as workspace:
         session = ReloadSession(workspace)
-        observed = read_sources(folder)
-        active = stage(observed, workspace)
+        baseline = observed = read_sources(folder)
+        build, app_sources = None, None
+        installed_bundle = folder / ACTIVE_BUNDLE
+        try:
+            build = read_build(folder / RELEASE_FILE)
+            if installed_bundle.is_file():
+                installed, files = read_bundle(installed_bundle)
+                if installed.core == build.core and installed.version > build.version:
+                    app_sources = files
+        except (OSError, ValueError):
+            pass  # The installer copy remains available when a saved update cannot be read.
+        reload_args = tuple(arg for arg in arguments if arg not in ("--replace-overlay", "--show-relay-setup"))
+        active = stage(baseline, workspace)
         if initial_state is not None:
             session.write(initial_state)
-        child = session.start(active, arguments)
-        reload_args = tuple(arg for arg in arguments if arg not in ("--replace-overlay", "--show-relay-setup"))
+        if app_sources is not None:
+            cached = None
+            try:
+                cached = stage(updated_sources(baseline, baseline, app_sources), workspace)
+                validate(cached)
+                active.cleanup()
+                active, build = cached, installed
+            except (OSError, SyntaxError, ValueError, subprocess.TimeoutExpired):
+                if cached:
+                    cached.cleanup()
+                app_sources = None
+        child = session.start(active, arguments, build)
         pending = None
         while child.poll() is None:
             time.sleep(SCAN_SECONDS)
@@ -185,21 +213,29 @@ def supervise(folder, arguments, initial_state=None):
                 sources = read_sources(folder)
             except OSError:
                 continue  # An editor or extractor may have a source file locked.
-            if sources == observed:
+            remote = build is not None and session.app_update.is_file()
+            if not remote and sources == observed:
                 pending = None
                 continue
-            if sources != pending:
+            if not remote and sources != pending:
                 pending = sources
                 continue
 
             observed, pending = sources, None
             candidate = None
+            next_build, next_app = build, app_sources
             try:
-                candidate = stage(sources, workspace)
+                if remote:
+                    next_build, next_app = read_bundle(session.app_update)
+                    if next_build.core != build.core or next_build.version <= build.version:
+                        raise ValueError("The app update is for another installation or already applied.")
+                candidate = stage(updated_sources(baseline, sources, next_app), workspace)
                 validate(candidate)
             except (OSError, SyntaxError, ValueError, subprocess.TimeoutExpired) as exc:
                 if candidate:
                     candidate.cleanup()
+                if remote:
+                    reject_update(session, "Could not validate the app update.")
                 print(f"Minimap update skipped: {exc}", file=sys.stderr)
                 continue
 
@@ -214,23 +250,34 @@ def supervise(folder, arguments, initial_state=None):
                     exit_code = child.wait()
                 else:
                     candidate.cleanup()
+                    if remote:
+                        reject_update(session, "The minimap was busy. Try the update again.")
                     continue
             session.request.unlink(missing_ok=True)
             if exit_code != RELOAD_EXIT:
                 candidate.cleanup()
                 break
 
-            child = session.start(candidate, reload_args)
-            if session.ready_within(child):
+            child = session.start(candidate, reload_args, next_build)
+            ready = session.ready_within(child)
+            if ready and remote:
+                try:
+                    session.app_update.replace(installed_bundle)
+                except OSError:
+                    ready = False
+            if ready:
                 active.cleanup()
                 active = candidate
+                build, app_sources = next_build, next_app
             else:
                 if child.poll() is None:
                     child.terminate()
                     child.wait()
                 candidate.cleanup()
+                if remote:
+                    reject_update(session, "Update could not start. Restored the previous version.")
                 print("Minimap update could not start. Restoring the previous version.", file=sys.stderr)
-                child = session.start(active, reload_args)
+                child = session.start(active, reload_args, build)
                 if not session.ready_within(child):
                     if child.poll() is None:
                         child.terminate()
@@ -239,6 +286,20 @@ def supervise(folder, arguments, initial_state=None):
             session.state.unlink(missing_ok=True)
         active.cleanup()
         return child.wait()
+
+
+def updated_sources(baseline, local, app_sources):
+    if app_sources is None:
+        return local
+    core = {name: data for name, data in local.items() if name in CORE_MODULES}
+    # Keep watching files the user edits in the current session.
+    edits = {name: data for name, data in local.items() if name not in CORE_MODULES and baseline.get(name) != data}
+    return core | app_sources | edits
+
+
+def reject_update(session, reason):
+    session.app_update.unlink(missing_ok=True)
+    session.update_error.write_text(reason, encoding="utf-8")
 
 
 def main():

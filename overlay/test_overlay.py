@@ -5,6 +5,7 @@ from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import asdict, replace
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
@@ -20,6 +21,7 @@ import socket
 import sys
 import unittest
 
+from app_updates import AppBuild, RELEASE_FILE, UpdateAsset, download_update, find_update, read_bundle
 from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, MOTION_PACKET, MotionPortError,
                          MotionReceiver, Pose, decode_motion, load_level, read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
@@ -50,6 +52,39 @@ from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVA
 
 
 class OverlayTests(unittest.TestCase):
+    def test_app_release_rejects_modified_packages_and_keeps_core_files_out(self):
+        base = AppBuild("a" * 64, 1)
+        update = AppBuild(base.core, 2)
+        buffer = BytesIO()
+        with ZipFile(buffer, "w") as archive:
+            archive.writestr(RELEASE_FILE, json.dumps(asdict(update)))
+            archive.writestr("minimap_overlay.py", "pass\n")
+        payload = buffer.getvalue()
+        name = f"Universal-Minimap-App-{base.core}-2.zip"
+        url = "https://github.com/m54soz/Universal-Minimap/releases/download/windows-2026-12-11-r4/" + name
+        digest = sha256(payload).hexdigest()
+        release = {"tag_name": "windows-2026-12-11-r4", "assets": [
+            {"name": name, "size": len(payload), "digest": "sha256:" + digest, "browser_download_url": url}]}
+        with TemporaryDirectory() as directory:
+            pending = Path(directory) / "pending.zip"
+            with patch("app_updates.get_bytes", return_value=json.dumps(release).encode()):
+                asset = find_update(base)
+                self.assertEqual(asset, UpdateAsset(update, url, len(payload), digest))
+                self.assertIsNone(find_update(update))
+            with patch("app_updates.get_bytes", return_value=payload):
+                download_update(asset, base, pending)
+                self.assertEqual(read_bundle(pending), (update, {"minimap_overlay.py": b"pass\n"}))
+                with self.assertRaisesRegex(ValueError, "new Setup"):
+                    download_update(asset, AppBuild("b" * 64, 1), pending)
+            with patch("app_updates.get_bytes", return_value=bytes(len(payload))):
+                with self.assertRaisesRegex(ValueError, "SHA-256"):
+                    download_update(asset, base, pending)
+            self.assertEqual(pending.read_bytes(), payload)
+        with ZipFile(buffer, "a") as archive:
+            archive.writestr("live_reload.py", "pass\n")
+        with self.assertRaisesRegex(ValueError, "unexpected file"):
+            read_bundle(BytesIO(buffer.getvalue()))
+
     def test_launcher_metadata_finds_custom_install_and_active_user_folder(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

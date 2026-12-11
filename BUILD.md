@@ -9,3 +9,5 @@ python -m unittest discover -s overlay -p "test_overlay.py"
 ```
 
 The default build creates an offline installer. For a small download installer, also pass `--payload-url` with the public HTTPS release URL and `--payload-output` with a local ZIP path. Publish that exact ZIP at the URL so setup can verify its checksum before installing.
+
+For a public Windows release, also pass `--release` with a number higher than the previous release and `--app-output-dir dist`. Attach both `Universal-Minimap-Setup.exe` and the generated `Universal-Minimap-App-*.zip` to the same GitHub `windows-YYYY-MM-DD` release (or a `-rN` revision tag). The app checks GitHub's SHA-256 digest before applying the ZIP. Use a new runtime folder version when bundled runtime files change so Setup installs the new runtime alongside the previous copy.

@@ -15,7 +15,9 @@ import time
 import tkinter as tk
 from tkinter import messagebox
 from traceback import format_exception
+import webbrowser
 
+from app_updates import LATEST_RELEASE, download_update, find_update, read_build
 from beamng_data import (CameraReader, LevelData, LevelLog, MotionPortError, MotionReceiver, Pose, load_level,
                          read_motion_settings, safe_level)
 from drift import RouteStore
@@ -167,12 +169,21 @@ def show_overlay_window(root, keys, passive):
 
 
 class Overlay:
-    def __init__(self, root, args, state=None, *, relay_access=None):
+    def __init__(self, root, args, state=None, *, relay_access=None, update_session=None):
         from PIL import ImageTk
         from render import draw_map
 
         self.root = root
         self.args = args
+        self.update_session = update_session
+        try:
+            self.app_build = read_build(update_session.build) if update_session and not args.demo else None
+        except (OSError, ValueError):
+            self.app_build = None
+        self.update_asset = self.update_job = None
+        self.update_download = False
+        self.next_update_check = time.monotonic() + 5
+        self.update_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="app-updates") if self.app_build else None
         state = state or {}
         editor = state.get("editor")
         self.pending_editor_state = editor if isinstance(editor, dict) else None
@@ -283,6 +294,10 @@ class Overlay:
         self.status.pack(side="left", fill="x", expand=True, padx=9, pady=3)
         resize = tk.Label(footer, text="◢", cursor="size_nw_se", fg=SUBTLE, bg=HEADER)
         resize.pack(side="right", padx=6)
+        if self.app_build:
+            self.update_button = self.button(footer, "Updates", self.update_clicked)
+            self.update_button.pack(side="right", padx=3)
+            tooltip(self.update_button, "Check GitHub for a minimap update. App fixes install here without downloading Setup.")
         tk.Frame(root, height=1, bg=theme.DIVIDER).pack(side="bottom", fill="x")
 
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
@@ -819,6 +834,8 @@ class Overlay:
             pose = self.receiver.latest()
         self.accept_pose(pose, now)
         self.refresh_relay(now)
+        if self.app_build:
+            self.refresh_app_update(now)
         if self.pose is None and not self.args.demo and now - self.last_settings_check >= 2:
             self.last_settings_check = now
             self.motion_settings = read_motion_settings(self.args.profile)
@@ -845,6 +862,48 @@ class Overlay:
             if not self.map_preview and self.keys.visible is not False and now - self.last_render >= 0.028:
                 self.render(width, height)
                 self.last_render = now
+
+    def check_app_update(self):
+        self.next_update_check = time.monotonic() + 2 * 60 * 60
+        self.update_download = False
+        self.update_button.configure(text="Checking…")
+        self.update_job = self.update_worker.submit(find_update, self.app_build)
+
+    def update_clicked(self):
+        if self.update_job is not None or self.update_session.app_update.exists():
+            return
+        if self.update_asset is None:
+            self.check_app_update()
+        elif self.update_asset.build.core != self.app_build.core:
+            webbrowser.open(LATEST_RELEASE)
+        else:
+            self.update_download = True
+            self.update_button.configure(text="Downloading…")
+            self.update_job = self.update_worker.submit(download_update, self.update_asset, self.app_build,
+                                                        self.update_session.app_update)
+
+    def refresh_app_update(self, now):
+        if self.update_session.update_error.is_file():
+            try:
+                self.update_session.update_error.unlink()
+            except OSError:
+                pass
+            self.update_button.configure(text="Retry update")
+        if self.update_job is not None and self.update_job.done():
+            try:
+                result = self.update_job.result()
+            except (OSError, ValueError):
+                self.update_button.configure(text="Retry update")
+            else:
+                if self.update_download:
+                    self.update_button.configure(text="Applying…" if self.update_session.app_update.exists() else "Retry update")
+                else:
+                    self.update_asset = result
+                    label = ("Install update" if result.build.core == self.app_build.core else "Get Setup") if result else "Up to date"
+                    self.update_button.configure(text=label)
+            self.update_job = None
+        elif self.update_job is None and self.update_asset is None and self.relay_online and now >= self.next_update_check:
+            self.check_app_update()
 
     def refresh_relay(self, now):
         if not self.relay_online:
@@ -1076,6 +1135,8 @@ class Overlay:
         self.arrow_worker.shutdown(wait=False, cancel_futures=True)
         if self.relay_worker:
             self.relay_worker.shutdown(wait=False, cancel_futures=True)
+        if self.update_worker:
+            self.update_worker.shutdown(wait=False, cancel_futures=True)
         self.root.destroy()
 
 
@@ -1218,7 +1279,7 @@ def main():
     root.withdraw()
     set_window_icon(root, args)
     try:
-        overlay = Overlay(root, args, session.read() if session else None, relay_access=access)
+        overlay = Overlay(root, args, session.read() if session else None, relay_access=access, update_session=session)
     except (OSError, ImportError, tk.TclError) as exc:
         if reuse_running and isinstance(exc, MotionPortError) and overlay_running():
             root.destroy()
@@ -1235,7 +1296,7 @@ def main():
     def check_for_update():
         nonlocal exit_code
         try:
-            if overlay.last_render and not session.ready.exists():
+            if (overlay.last_render or overlay.keys.visible is False) and not session.ready.exists():
                 session.ready.touch()
             if session.snapshot_request.exists():
                 session.write(overlay.capture(), snapshot=True)
