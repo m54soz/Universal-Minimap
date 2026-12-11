@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from configparser import ConfigParser, Error as ConfigError
 from functools import partial
+from http.client import HTTPException
 import json
 import math
 import os
@@ -155,6 +156,16 @@ def runtime_layers(api, level, existing):
     return MapLayers(data)
 
 
+def prepare_startup_update(build, destination):
+    asset = find_update(build)
+    if asset is None:
+        return False
+    if asset.build.core != build.core:
+        return True
+    download_update(asset, build, destination)
+    return False
+
+
 def show_overlay_window(root, keys, passive):
     root.deiconify()
     root.update_idletasks()
@@ -180,10 +191,7 @@ class Overlay:
             self.app_build = read_build(update_session.build) if update_session and not args.demo else None
         except (OSError, ValueError):
             self.app_build = None
-        self.update_asset = self.update_job = None
-        self.update_download = False
-        self.next_update_check = time.monotonic() + 5
-        self.update_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="app-updates") if self.app_build else None
+        self.update_job = self.update_worker = None
         state = state or {}
         editor = state.get("editor")
         self.pending_editor_state = editor if isinstance(editor, dict) else None
@@ -295,9 +303,8 @@ class Overlay:
         resize = tk.Label(footer, text="◢", cursor="size_nw_se", fg=SUBTLE, bg=HEADER)
         resize.pack(side="right", padx=6)
         if self.app_build:
-            self.update_button = self.button(footer, "Updates", self.update_clicked)
-            self.update_button.pack(side="right", padx=3)
-            tooltip(self.update_button, "Check GitHub for a minimap update. App fixes install here without downloading Setup.")
+            self.setup_button = self.button(footer, "Get new Setup", lambda: webbrowser.open(LATEST_RELEASE))
+            tooltip(self.setup_button, "This release changes core installation files. Download the new Windows installer from GitHub.")
         tk.Frame(root, height=1, bg=theme.DIVIDER).pack(side="bottom", fill="x")
 
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
@@ -338,6 +345,7 @@ class Overlay:
         self.placement.start()
         self.key_timer = root.after(12, self.keys_tick)
         self.tick_timer = root.after(0, self.tick)
+        self.start_app_update()
 
     @staticmethod
     def button(parent, label, command, width=None, *, role="default"):
@@ -834,8 +842,8 @@ class Overlay:
             pose = self.receiver.latest()
         self.accept_pose(pose, now)
         self.refresh_relay(now)
-        if self.app_build:
-            self.refresh_app_update(now)
+        if self.update_job is not None:
+            self.refresh_app_update()
         if self.pose is None and not self.args.demo and now - self.last_settings_check >= 2:
             self.last_settings_check = now
             self.motion_settings = read_motion_settings(self.args.profile)
@@ -863,47 +871,28 @@ class Overlay:
                 self.render(width, height)
                 self.last_render = now
 
-    def check_app_update(self):
-        self.next_update_check = time.monotonic() + 2 * 60 * 60
-        self.update_download = False
-        self.update_button.configure(text="Checking…")
-        self.update_job = self.update_worker.submit(find_update, self.app_build)
-
-    def update_clicked(self):
-        if self.update_job is not None or self.update_session.app_update.exists():
+    def start_app_update(self):
+        if self.app_build is None:
             return
-        if self.update_asset is None:
-            self.check_app_update()
-        elif self.update_asset.build.core != self.app_build.core:
-            webbrowser.open(LATEST_RELEASE)
-        else:
-            self.update_download = True
-            self.update_button.configure(text="Downloading…")
-            self.update_job = self.update_worker.submit(download_update, self.update_asset, self.app_build,
-                                                        self.update_session.app_update)
-
-    def refresh_app_update(self, now):
-        if self.update_session.update_error.is_file():
-            try:
-                self.update_session.update_error.unlink()
-            except OSError:
+        try:
+            # Live reload and rollback reuse this session. Check again on the next normal launch.
+            with (self.update_session.directory / "startup-update-checked").open("x"):
                 pass
-            self.update_button.configure(text="Retry update")
-        if self.update_job is not None and self.update_job.done():
-            try:
-                result = self.update_job.result()
-            except (OSError, ValueError):
-                self.update_button.configure(text="Retry update")
-            else:
-                if self.update_download:
-                    self.update_button.configure(text="Applying…" if self.update_session.app_update.exists() else "Retry update")
-                else:
-                    self.update_asset = result
-                    label = ("Install update" if result.build.core == self.app_build.core else "Get Setup") if result else "Up to date"
-                    self.update_button.configure(text=label)
-            self.update_job = None
-        elif self.update_job is None and self.update_asset is None and self.relay_online and now >= self.next_update_check:
-            self.check_app_update()
+        except OSError:
+            return
+        self.update_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="app-updates")
+        self.update_job = self.update_worker.submit(prepare_startup_update, self.app_build, self.update_session.app_update)
+
+    def refresh_app_update(self):
+        if not self.update_job.done():
+            return
+        job, self.update_job = self.update_job, None
+        try:
+            needs_setup = job.result()
+        except (OSError, ValueError, HTTPException):
+            return  # Offline or temporarily unavailable. A later launch can retry.
+        if needs_setup:
+            self.setup_button.pack(side="right", padx=3)
 
     def refresh_relay(self, now):
         if not self.relay_online:

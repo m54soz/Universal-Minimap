@@ -52,6 +52,37 @@ from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVA
 
 
 class OverlayTests(unittest.TestCase):
+    def test_startup_automatically_stages_app_updates_and_only_prompts_for_setup(self):
+        build = AppBuild("a" * 64, 10)
+        scenarios = (
+            (UpdateAsset(AppBuild(build.core, 11), "", 1, ""), True, False),
+            (UpdateAsset(AppBuild("b" * 64, 11), "", 1, ""), False, True),
+            (None, False, False),
+            (OSError("Offline"), False, False),
+        )
+        for release, expect_download, expect_prompt in scenarios:
+            with self.subTest(release=release), TemporaryDirectory() as directory:
+                session = ReloadSession(directory)
+                overlay = Overlay.__new__(Overlay)
+                overlay.app_build, overlay.update_session = build, session
+                overlay.update_worker = overlay.update_job = None
+                overlay.setup_button = Mock()
+                with patch("minimap_overlay.find_update") as check, patch("minimap_overlay.download_update") as download:
+                    if isinstance(release, Exception):
+                        check.side_effect = release
+                    else:
+                        check.return_value = release
+                    overlay.start_app_update()
+                    overlay.update_worker.shutdown(wait=True)
+                    overlay.refresh_app_update()
+                    overlay.start_app_update()  # Live reload or rollback stays in this session.
+                    check.assert_called_once_with(build)
+                    if expect_download:
+                        download.assert_called_once_with(release, build, session.app_update)
+                    else:
+                        download.assert_not_called()
+                    self.assertEqual(overlay.setup_button.pack.called, expect_prompt)
+
     def test_app_release_rejects_modified_packages_and_keeps_core_files_out(self):
         base = AppBuild("a" * 64, 1)
         update = AppBuild(base.core, 2)
