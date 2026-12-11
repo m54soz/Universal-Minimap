@@ -44,6 +44,7 @@ BG = theme.MAP_BG
 HEADER = theme.SURFACE
 TEXT = theme.TEXT
 SUBTLE = theme.MUTED
+APP_UPDATE_INTERVAL = 5 * 60
 
 
 def find_game():
@@ -161,13 +162,22 @@ def runtime_layers(api, level, existing):
     return scene
 
 
-def prepare_startup_update(build, destination):
+def prepare_app_update(build, session):
     asset = find_update(build)
     if asset is None:
         return False
     if asset.build.core != build.core:
         return True
-    download_update(asset, build, destination)
+    attempted = session.directory / "app-update-attempt"
+    if session.update_error.is_file():
+        try:
+            if int(attempted.read_text(encoding="ascii")) == asset.build.version:
+                return False  # A failed build should not restart the overlay again in this session.
+        except (OSError, ValueError):
+            pass
+        session.update_error.unlink(missing_ok=True)
+    attempted.write_text(str(asset.build.version), encoding="ascii")
+    download_update(asset, build, session.app_update)
     return False
 
 
@@ -197,6 +207,7 @@ class Overlay:
         except (OSError, ValueError):
             self.app_build = None
         self.update_job = self.update_worker = None
+        self.next_update_check = 0.0
         state = state or {}
         editor = state.get("editor")
         self.pending_editor_state = editor if isinstance(editor, dict) else None
@@ -855,8 +866,8 @@ class Overlay:
             pose = self.receiver.latest()
         self.accept_pose(pose, now)
         self.refresh_relay(now)
-        if self.update_job is not None:
-            self.refresh_app_update()
+        if self.update_worker is not None:
+            self.refresh_app_update(now)
         if self.pose is None and not self.args.demo and now - self.last_settings_check >= 2:
             self.last_settings_check = now
             self.motion_settings = read_motion_settings(self.args.profile)
@@ -889,27 +900,37 @@ class Overlay:
                     self.render_interval = min(0.030, max(0.016, 2.5 * (time.monotonic() - started)))
 
     def start_app_update(self):
-        if self.app_build is None:
+        if self.app_build is None or self.update_worker is not None:
             return
+        now = time.monotonic()
+        self.update_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="app-updates")
         try:
-            # Live reload and rollback reuse this session. Check again on the next normal launch.
+            # Keep normal launches immediate and avoid checking again right after a live reload.
             with (self.update_session.directory / "startup-update-checked").open("x"):
                 pass
         except OSError:
+            self.next_update_check = now + APP_UPDATE_INTERVAL
             return
-        self.update_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="app-updates")
-        self.update_job = self.update_worker.submit(prepare_startup_update, self.app_build, self.update_session.app_update)
+        self.refresh_app_update(now)
 
-    def refresh_app_update(self):
-        if not self.update_job.done():
-            return
-        job, self.update_job = self.update_job, None
-        try:
-            needs_setup = job.result()
-        except (OSError, ValueError, HTTPException):
-            return  # Offline or temporarily unavailable. A later launch can retry.
-        if needs_setup:
-            self.setup_button.pack(side="right", padx=3)
+    def refresh_app_update(self, now):
+        if self.update_job is not None:
+            if not self.update_job.done():
+                return
+            job, self.update_job = self.update_job, None
+            try:
+                needs_setup = job.result()
+            except (OSError, ValueError, HTTPException):
+                pass  # Leave the minimap running when GitHub is unavailable.
+            else:
+                if needs_setup:
+                    self.setup_button.pack(side="right", padx=3)
+                else:
+                    self.setup_button.pack_forget()
+        if now >= self.next_update_check:
+            self.next_update_check = now + APP_UPDATE_INTERVAL
+            if not self.update_session.app_update.is_file():
+                self.update_job = self.update_worker.submit(prepare_app_update, self.app_build, self.update_session)
 
     def refresh_relay(self, now):
         if not self.relay_online:

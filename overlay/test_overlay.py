@@ -33,7 +33,7 @@ from live_reload import ReloadSession, background_process_options, read_saved_st
 from map_cache import encode_portable, map_fingerprint, read_cache, write_bytes
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
 from map_preview import PreviewRoadCache, draw_preview, fitted_view
-from minimap_overlay import (Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
+from minimap_overlay import (APP_UPDATE_INTERVAL, Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
                              relay_sync_folder, show_overlay_window, startup_relay_account)
 from relay_browser import RelayRouteBrowser
 from relay_catalog import (BRIDGE_FORMAT, CatalogError, CatalogRoute, FolderCatalog, find_routes, map_label,
@@ -126,6 +126,7 @@ class OverlayTests(unittest.TestCase):
                 overlay = Overlay.__new__(Overlay)
                 overlay.app_build, overlay.update_session = build, session
                 overlay.update_worker = overlay.update_job = None
+                overlay.next_update_check = 0
                 overlay.setup_button = Mock()
                 with patch("minimap_overlay.find_update") as check, patch("minimap_overlay.download_update") as download:
                     if isinstance(release, Exception):
@@ -134,7 +135,7 @@ class OverlayTests(unittest.TestCase):
                         check.return_value = release
                     overlay.start_app_update()
                     overlay.update_worker.shutdown(wait=True)
-                    overlay.refresh_app_update()
+                    overlay.refresh_app_update(overlay.next_update_check - 1)
                     overlay.start_app_update()  # Live reload or rollback stays in this session.
                     check.assert_called_once_with(build)
                     if expect_download:
@@ -142,6 +143,39 @@ class OverlayTests(unittest.TestCase):
                     else:
                         download.assert_not_called()
                     self.assertEqual(overlay.setup_button.pack.called, expect_prompt)
+
+    def test_running_minimap_checks_again_and_skips_a_failed_build_until_the_next_release(self):
+        build = AppBuild("a" * 64, 10)
+        update = UpdateAsset(AppBuild(build.core, 11), "", 1, "")
+        newer = UpdateAsset(AppBuild(build.core, 12), "", 1, "")
+        with TemporaryDirectory() as directory:
+            session = ReloadSession(directory)
+            overlay = Overlay.__new__(Overlay)
+            overlay.app_build, overlay.update_session = build, session
+            overlay.update_worker = overlay.update_job = None
+            overlay.next_update_check = 0
+            overlay.setup_button = Mock()
+            with patch("minimap_overlay.time.monotonic", return_value=1), \
+                    patch("minimap_overlay.find_update", side_effect=(None, update, update, newer)) as check, \
+                    patch("minimap_overlay.download_update") as download:
+                overlay.start_app_update()
+                try:
+                    overlay.update_job.result(timeout=5)
+                    overlay.refresh_app_update(APP_UPDATE_INTERVAL)
+                    check.assert_called_once_with(build)
+                    for elapsed in (1, 2, 3):
+                        now = 1 + elapsed * APP_UPDATE_INTERVAL
+                        overlay.refresh_app_update(now)
+                        overlay.update_job.result(timeout=5)
+                        overlay.refresh_app_update(now + 1)
+                        if elapsed == 1:
+                            session.update_error.write_text("Could not start", encoding="utf-8")
+                    self.assertEqual(check.call_count, 4)
+                    self.assertEqual(download.call_args_list,
+                                     [call(update, build, session.app_update), call(newer, build, session.app_update)])
+                    overlay.setup_button.pack.assert_not_called()
+                finally:
+                    overlay.update_worker.shutdown(wait=True)
 
     def test_app_release_rejects_modified_packages_and_keeps_core_files_out(self):
         base = AppBuild("a" * 64, 1)
