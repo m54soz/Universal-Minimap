@@ -6,7 +6,7 @@ A standalone Windows overlay for single-player and BeamMP. The minimap uses Moti
 
 Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minimap/releases/latest/download/Universal-Minimap-Setup.exe) from the current release.
 
-1. Run **Universal-Minimap-Setup.exe**. It puts the minimap and its Windows runtime in `%USERPROFILE%\Documents\universal-minimap`.
+1. Run **Universal-Minimap-Setup.exe**. It downloads the minimap and its Windows runtime into `%USERPROFILE%\Documents\universal-minimap`.
 2. Click **Start Universal Minimap** when setup finishes. The first launch creates a **Universal Minimap** desktop shortcut.
 3. In BeamNG, set the display to **Borderless** or **Windowed**. Enable **MotionSim UDP protocol** in **Options → Other → Protocols** and use **127.0.0.1** on port **4444**.
 4. Enter a vehicle. Use **[** and **]** to zoom, or hold **2** and scroll. Use **Preview** for the large map and **Drift Route** to create or edit a route.
@@ -24,17 +24,11 @@ Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minim
 
 Minimap preferences, route saves, caches and account credentials live in the user's local profile. Windows protects the saved account credentials. The source and installer contain no user saves or keys.
 
-## Build and test on Windows x64
+## Legacy HUD app
 
-The installer compiles with the Windows .NET Framework C# compiler. Supply an existing trusted runtime ZIP containing `runtimes/win-x64-YYYYMMDD`, or prepare one from a clean, complete CPython installation with Tcl/Tk and Pillow. Keep the Python and Pillow license notices in the runtime.
+The [legacy HUD app](LEGACY-HUD.md) installs inside BeamNG as a mod. Its drift editor and road chevrons are single-player features. The standalone Windows overlay supports the map and route editor on BeamMP.
 
-```powershell
-python tools/prepare_windows_runtime.py --python-home C:\Path\To\Python --output dist\windows-runtime.zip
-python tools/build_windows_setup.py --runtime-zip dist\windows-runtime.zip
-python -m unittest discover -s overlay -p "test_overlay.py"
-```
+## Build from source
 
-The default build produces a single offline executable. For a public download build, pass `--payload-url` and `--payload-output` to create a smaller setup and a separate release ZIP. Publish the generated payload at the exact HTTPS URL in the setup. Setup checks the SHA-256 before extracting it.
-
-The [legacy BeamNG HUD app](LEGACY-HUD.md) remains available as source. The standalone Windows installer is the version intended for BeamMP users.
+The [Windows build guide](BUILD.md) has the commands to build the installer and run the tests.
 

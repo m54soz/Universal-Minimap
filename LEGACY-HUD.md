@@ -1,6 +1,6 @@
 # Legacy BeamNG HUD app
 
-The earlier in-game HUD app lives in `mod/`. It is a separate version of Universal Minimap for BeamNG single-player.
+The earlier Universal Minimap lives in `mod/` and runs inside BeamNG as a HUD app.
 
 ## Build and install
 
@@ -8,7 +8,7 @@ Run `python tools/build_mod.py` to create `dist/universal-minimap.zip`. Put that
 
 Use **[** and **]** or hold **2** and scroll to zoom. The HUD app settings include map imagery, terrain contours, labels, traffic, trail and units. It can display BeamNG's active GPS route. The **Drift** tool creates a single-player route and in-world guidance.
 
-BeamMP servers manage which in-game mods are enabled. Use the standalone Windows minimap from the [project guide](README.md) for a client-side overlay on BeamMP.
+BeamMP servers manage which in-game mods can load. The legacy drift editor and road chevrons are disabled in multiplayer even if the server distributes the HUD app. The standalone Windows minimap keeps mapping and route editing available on BeamMP. [Standalone setup](README.md)
 
 ## Developer checks
 
