@@ -841,7 +841,9 @@ class Overlay:
 
     def tick(self):
         now = time.monotonic()
-        delay = 50 if self.keys.visible is False else 16
+        preview = self.map_preview
+        live_preview = preview and preview.tracks_player and preview.keys.visible is not False
+        delay = 16 if self.keys.visible is not False or live_preview else 50
         remaining = self.last_render + self.render_interval - now
         if delay == 16 and not self.map_preview and 0 < remaining < 0.016:
             delay = max(8, math.ceil(remaining * 1000))

@@ -395,6 +395,11 @@ def map_scale_bar(width, scale, metric=True):
     return f"{distance:,} {'m' if metric else 'ft'}", distance * scale / units_per_metre
 
 
+def vehicle_arrow(x, y, heading):
+    c, s = math.cos(heading), math.sin(heading)
+    return [(x + a * c - b * s, y + a * s + b * c) for a, b in ((0, -13), (9, 10), (0, 6), (-9, 10))]
+
+
 def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, center=None, route=None, drift_guide=False,
              saved_route=False, selected_waypoint=None, map_preview=False, *, navigation=True, opaque=False):
     w, h = size
@@ -459,9 +464,7 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
         draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint)
     if pose:
         px, py = at(pose.x, pose.y)
-        bearing = pose.heading - rotation
-        c, s = math.cos(bearing), math.sin(bearing)
-        arrow = [(px + a*c - b*s, py + a*s + b*c) for a, b in [(0, -13), (9, 10), (0, 6), (-9, 10)]]
+        arrow = vehicle_arrow(px, py, pose.heading - rotation)
         draw.polygon(arrow, fill=theme.ACCENT, outline=theme.BG, width=2)
     if not navigation:
         return map_image

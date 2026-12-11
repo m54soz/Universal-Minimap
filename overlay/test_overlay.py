@@ -32,7 +32,7 @@ from install_overlay import INSTALL_FILES, copy_legacy_sync, documents_install, 
 from live_reload import ReloadSession, background_process_options, read_saved_state
 from map_cache import encode_portable, map_fingerprint, read_cache, write_bytes
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
-from map_preview import PreviewRoadCache, draw_preview, fitted_view
+from map_preview import MapPreview, MapViewport, PreviewRoadCache, draw_preview, fitted_view
 from minimap_overlay import (APP_UPDATE_INTERVAL, Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
                              relay_sync_folder, show_overlay_window, startup_relay_account)
 from relay_browser import RelayRouteBrowser
@@ -52,6 +52,32 @@ from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVA
 
 
 class OverlayTests(unittest.TestCase):
+    def test_large_preview_player_marker_tracks_the_displayed_map_and_hides_off_map(self):
+        preview = MapPreview.__new__(MapPreview)
+        preview.canvas = Mock()
+        preview.player_marker = 9
+        preview.last_player_points = None
+        preview.library = None
+        preview.map_id = "current_map"
+        preview.view = SimpleNamespace(level="current_map", pose=Pose(1020, 1010, 0, 10, math.pi / 2))
+        preview.presented = MapViewport((300, 200), (1000, 1000), 100), None
+
+        preview.draw_player_marker()
+        self.assertEqual(preview.canvas.coords.call_args.args[:3], (9, 183.0, 90.0))
+        preview.canvas.itemconfigure.assert_called_once_with(9, state="normal")
+        preview.draw_player_marker()
+        self.assertEqual(preview.canvas.coords.call_count, 1)
+
+        preview.view.pose = Pose(1015, 1020, 0, 10, 0)
+        preview.presented = MapViewport((300, 200), (1000, 1000), 50), None
+        preview.draw_player_marker()
+        self.assertEqual(preview.canvas.coords.call_args.args[:3], (9, 180.0, 47.0))
+
+        preview.map_id = "different_map"
+        preview.draw_player_marker()
+        preview.canvas.itemconfigure.assert_called_with(9, state="hidden")
+        self.assertIsNone(preview.last_player_points)
+
     def test_rotated_map_layer_preserves_filtered_pixels_without_recaching_the_source(self):
         image = Image.new("RGBA", (12, 12))
         ImageDraw.Draw(image).rectangle((2, 3, 9, 11), fill=(119, 169, 188, 177))

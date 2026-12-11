@@ -167,6 +167,9 @@ class MapPreview:
         self.canvas = tk.Canvas(self.window, bg=theme.MAP_BG, borderwidth=0, highlightthickness=0, cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
         self.image = self.canvas.create_image(0, 0, anchor="nw")
+        self.player_marker = self.canvas.create_polygon(0, 0, 0, 0, 0, 0, 0, 0, state="hidden",
+                                                        fill=theme.ACCENT, outline=theme.BG, width=2)
+        self.last_player_points = None
         self.compass = self.canvas.create_oval(0, 0, 0, 0, fill=theme.BG, outline=theme.EDGE)
         self.north = self.canvas.create_text(0, 0, text="N", fill=theme.TEXT, font=(theme.FONT, 8))
         self.scale_chip = self.canvas.create_rectangle(0, 0, 0, 0, fill=theme.BG, outline=theme.DIVIDER)
@@ -234,6 +237,10 @@ class MapPreview:
 
     def scene(self):
         return self.preview_scene if self.external_map else self.view.scene
+
+    @property
+    def tracks_player(self):
+        return self.library is None and bool(self.map_id) and self.map_id == self.view.level
 
     def fit(self):
         scene = self.scene()
@@ -347,6 +354,27 @@ class MapPreview:
             return self.presented[0].scale
         return min(self.canvas.winfo_width(), self.canvas.winfo_height()) / (2 * self.range)
 
+    def draw_player_marker(self):
+        points = None
+        pose = self.view.pose if self.tracks_player else None
+        if pose and self.presented:
+            from render import vehicle_arrow
+
+            viewport = self.presented[0]
+            width, height = viewport.size
+            scale = viewport.scale
+            x = width / 2 + (pose.x - viewport.center[0]) * scale
+            y = height / 2 + (viewport.center[1] - pose.y) * scale
+            if -16 <= x <= width + 16 and -16 <= y <= height + 16:
+                points = tuple(round(value, 1) for point in vehicle_arrow(x, y, pose.heading) for value in point)
+        previous = self.last_player_points
+        if points != previous:
+            if points is not None:
+                self.canvas.coords(self.player_marker, *points)
+            if (points is None) != (previous is None):
+                self.canvas.itemconfigure(self.player_marker, state="hidden" if points is None else "normal")
+            self.last_player_points = points
+
     def use_frame(self, key, pixels, photo=None):
         if self.rendered is not None and self.frame.width * self.frame.height <= 3_500_000:
             self.recent_frames.append((self.rendered, self.frame, self.frame_photo))
@@ -446,6 +474,7 @@ class MapPreview:
             self.reuse_frame(key)
         self.prepare_zoom(viewport, now)
         self.present(viewport)
+        self.draw_player_marker()
         if not self.job and self.needs_frame(*key):
             editor = self.editor
             route = editor.preview if editor else self.route
