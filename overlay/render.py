@@ -26,7 +26,7 @@ def map_font():
     return _fonts.font
 
 
-def resize_visible(image, size, left, top, ratio, resampling):
+def visible_resize_area(image, size, left, top, ratio):
     x0, y0 = max(0, math.ceil(left)), max(0, math.ceil(top))
     x1 = min(size[0], math.floor(left + image.width * ratio))
     y1 = min(size[1], math.floor(top + image.height * ratio))
@@ -34,7 +34,15 @@ def resize_visible(image, size, left, top, ratio, resampling):
         return None
     box = (max(0, (x0 - left) / ratio), max(0, (y0 - top) / ratio),
            min(image.width, (x1 - left) / ratio), min(image.height, (y1 - top) / ratio))
-    return image.resize((x1 - x0, y1 - y0), resampling, box=box), (x0, y0)
+    return (x1 - x0, y1 - y0), box, (x0, y0)
+
+
+def resize_visible(image, size, left, top, ratio, resampling):
+    area = visible_resize_area(image, size, left, top, ratio)
+    if area is None:
+        return None
+    output_size, box, position = area
+    return image.resize(output_size, resampling, box=box), position
 
 
 @dataclass
@@ -81,6 +89,24 @@ class Layer:
     def alpha(self):
         return self.image.getchannel("a")
 
+    @cached_property
+    def small_rgb_source(self):
+        return self.image.convert("RGBA").convert("RGB")
+
+    def resize_opaque(self, size, box):
+        if self.image.mode != "RGBa" or self.image.width * self.image.height > 512 * 512:
+            return None
+        left, top, right, bottom = box
+        # Bilinear resize looks farther into the source when downsampling.
+        support_x = max(1, (right - left) / size[0])
+        support_y = max(1, (bottom - top) / size[1])
+        crop = (max(0, math.floor(left - support_x)), max(0, math.floor(top - support_y)),
+                min(self.image.width, math.ceil(right + support_x)),
+                min(self.image.height, math.ceil(bottom + support_y)))
+        if self.alpha.crop(crop).getextrema()[0] != 255:
+            return None
+        return self.small_rgb_source.resize(size, Image.Resampling.BILINEAR, box=box)
+
     def project_opaque(self, size, x, y, scale, angle):
         """Skip the grid and blend only when every sampled source pixel is opaque."""
         if self.image.mode != "RGBa":
@@ -101,17 +127,22 @@ class Layer:
         return source.transform(size, Image.Transform.AFFINE, (a, b, c - left, d, e, f - top),
                                 Image.Resampling.BILINEAR)
 
+    def north_up_area(self, size, x, y, scale):
+        left = size[0] / 2 + (self.left - x) * scale
+        top = size[1] / 2 + (y - self.top) * scale
+        return visible_resize_area(self.image, size, left, top, scale / self.pixels_per_metre)
+
     def paint_north_up(self, target, x, y, scale):
-        # Resize just the visible part of a world-aligned layer. The generic
-        # affine path transforms a canvas-sized image even for a small layer.
-        left = target.width / 2 + (self.left - x) * scale
-        top = target.height / 2 + (y - self.top) * scale
-        visible = resize_visible(self.image, target.size, left, top, scale / self.pixels_per_metre,
-                                 Image.Resampling.BILINEAR)
-        if visible is None:
+        # Resize just the part of the layer drawn into this canvas.
+        area = self.north_up_area(target.size, x, y, scale)
+        if area is None:
             return
-        patch, position = visible
-        patch = patch.convert("RGBA")
+        output_size, box, position = area
+        solid = self.resize_opaque(output_size, box)
+        if solid is not None:
+            target.paste(solid, position)
+            return
+        patch = self.image.resize(output_size, Image.Resampling.BILINEAR, box=box).convert("RGBA")
         if target.mode == "RGB":
             target.paste(patch, position, patch)
         else:
@@ -140,33 +171,48 @@ def terrain_layer(terrain, adjacent=()):
     def shared_offset(coordinate, edges):
         return fade_span if any(start <= coordinate <= end for start, end in edges) else 0
 
-    south_shared = [shared_offset(xmin + x * step, south) for x in range(count)]
-    north_shared = [shared_offset(xmin + x * step, north) for x in range(count)]
+    columns = []
+    for x in range(count):
+        east_distance = (count - 1 - x) * step
+        west_distance = x * step
+        world_x = xmin + west_distance
+        columns.append((x, max(0, x - 1), min(count - 1, x + 1), west_distance, east_distance,
+                        shared_offset(world_x, south), shared_offset(world_x, north)))
+    height_range = max(1, high - low)
+    derivative_span = 2 * step
     pixels = []
     for y in range(count - 1, -1, -1):
-        world_y = ymin + y * step
+        south_distance = y * step
+        north_distance = (count - 1 - y) * step
+        world_y = ymin + south_distance
         west_shared = shared_offset(world_y, west)
         east_shared = shared_offset(world_y, east)
-        for x in range(count):
-            h = heights[y * count + x]
+        row = y * count
+        below_row = max(0, y - 1) * count
+        above_row = min(count - 1, y + 1) * count
+        for x, left_col, right_col, west_distance, east_distance, south_shared, north_shared in columns:
+            h = heights[row + x]
             if h is None:
                 pixels.append((0, 0, 0, 0))
                 continue
-            left, right = heights[y * count + max(0, x - 1)], heights[y * count + min(count - 1, x + 1)]
-            below, above = heights[max(0, y - 1) * count + x], heights[min(count - 1, y + 1) * count + x]
-            dx = (right - left) / (2 * step) if left is not None and right is not None else 0
-            dy = (above - below) / (2 * step) if below is not None and above is not None else 0
+            left, right = heights[row + left_col], heights[row + right_col]
+            below, above = heights[below_row + x], heights[above_row + x]
+            dx = (right - left) / derivative_span if left is not None and right is not None else 0
+            dy = (above - below) / derivative_span if below is not None and above is not None else 0
             shade = max(0, min(1, (0.45 * dx + 0.55 * dy + 0.7) / math.sqrt(1 + dx * dx + dy * dy)))
-            fraction = (h - low) / max(1, high - low)
             if water is not None and h < water:
-                colour = (23, 54, 72)
+                red, green, blue = 23, 54, 72
             else:
-                colour = (36 + fraction * 28, 54 + fraction * 18, 50 + fraction * 20)
-            distance = min(x * step + west_shared, (count - 1 - x) * step + east_shared,
-                           y * step + south_shared[x], (count - 1 - y) * step + north_shared[x], fade_span)
-            blend = distance / fade_span
-            alpha = round(255 * blend * blend * (3 - 2 * blend))
-            pixels.append(tuple(round(channel * (0.67 + shade * 0.50)) for channel in colour) + (alpha,))
+                fraction = (h - low) / height_range
+                red, green, blue = 36 + fraction * 28, 54 + fraction * 18, 50 + fraction * 20
+            distance = min(west_distance + west_shared, east_distance + east_shared,
+                           south_distance + south_shared, north_distance + north_shared)
+            alpha = 255
+            if distance < fade_span:
+                blend = distance / fade_span
+                alpha = round(255 * blend * blend * (3 - 2 * blend))
+            light = 0.67 + shade * 0.50
+            pixels.append((round(red * light), round(green * light), round(blue * light), alpha))
     image.putdata(pixels)
     return Layer(image, xmin - step / 2, ymax + step / 2, 1 / step)
 

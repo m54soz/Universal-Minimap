@@ -221,6 +221,17 @@ class OverlayTests(unittest.TestCase):
             self.assertLessEqual(max(high for _, high in error.getextrema()), 1)
         self.assertIsNone(layer.project_opaque((48, 35), -20, 25, 4.5, 0.4))
 
+    def test_opaque_terrain_resize_preserves_colors_and_checks_filter_neighbours(self):
+        image = Image.new("RGBA", (24, 24), (32, 78, 99, 255))
+        ImageDraw.Draw(image).rectangle((9, 6, 19, 16), fill=(73, 92, 108, 255))
+        image.putpixel((4, 7), (30, 65, 80, 120))
+        layer = Layer(image, 0, 24, 1)
+        size = (8, 9)
+        box = (7, 5, 19, 17)
+        expected = layer.image.resize(size, Image.Resampling.BILINEAR, box=box).convert("RGBA").convert("RGB")
+        self.assertEqual(layer.resize_opaque(size, box).tobytes(), expected.tobytes())
+        self.assertIsNone(layer.resize_opaque(size, (5, 5, 17, 17)))
+
     def test_batched_trail_and_guidance_match_the_individual_strokes(self):
         trail = ((-100, -35, True), (10, 25, False), (20, -11, False), (30, 19, True), (8, 55, False))
         guide = [(x, y, 0) for x, y, _ in trail]
