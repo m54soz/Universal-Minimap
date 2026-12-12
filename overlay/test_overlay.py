@@ -143,6 +143,30 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(draw.line.call_args.args[0][0], (448, 0))
         self.assertEqual(draw.line.call_args.args[0][-1], (576, 0))
 
+    def test_long_route_reuses_stroke_and_skips_offscreen_guidance_without_changing_pixels(self):
+        size = 360, 180
+        points = tuple((i * 0.31 - 520, 22 * math.sin(i / 90), 120, 7) for i in range(3800))
+        legs = [Leg(list(points[i:i + 201]), 60, True,
+                    [(x, y + 1.5, z, width) for x, y, z, width in points[i:i + 201]])
+                for i in range(0, len(points) - 1, 200)]
+        route = Plan([], legs, 1200, line=points)
+        scale, rotation = 2.1, 0.24
+        project = map_projection(size, 0, 0, scale, rotation)
+        view_bounds = (-98, -66, 98, 66)
+        original_bounds = (-100, -100, 100, 100)
+        args = (route, project, *size, True, True, None)
+        actual = Image.new("RGB", size)
+        draw_route(ImageDraw.Draw(actual), *args, bounds=original_bounds, view_bounds=view_bounds,
+                   scale=scale, compact=True)
+        self.assertNotIn("guide_strokes", legs[0].__dict__)
+        first, last = next(route.centerline.visible_ranges(original_bounds))
+        prepared = route.driving_stroke(first, last, scale)
+        self.assertIsNotNone(prepared)
+        self.assertIs(route.driving_stroke(first, last, scale), prepared)
+        reference = Image.new("RGB", size)
+        draw_route(ImageDraw.Draw(reference), *args, bounds=original_bounds, compact=True)
+        self.assertEqual(actual.tobytes(), reference.tobytes())
+
     def test_large_preview_player_marker_tracks_the_displayed_map_and_hides_off_map(self):
         preview = MapPreview.__new__(MapPreview)
         preview.canvas = Mock()

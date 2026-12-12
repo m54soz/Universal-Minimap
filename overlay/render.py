@@ -442,18 +442,28 @@ def visible_fraction(a, b, width, height):
     return left, right
 
 
+def centerline_paths(route, bounds, view_bounds, scale, compact):
+    ranges = route.centerline.visible_ranges(bounds if len(route.line) > 65 else None)
+    for first, last in ranges:
+        stroke = route.driving_stroke(first, last, scale) if compact and scale is not None else None
+        if stroke is None:
+            yield route.line[first:last], compact
+        else:
+            for line in stroke.visible_lines(view_bounds):
+                yield line, False
+
+
 def draw_route(draw, route, project, width, height, drift_guide, saved, font, selected_waypoint=None, *, bounds=None,
-               compact=False):
+               view_bounds=None, scale=None, compact=False):
     color = SAVED_COLOR if saved else ROAD_COLOR
     # The detailed preview rounds every join. The driving view uses a thin,
     # continuous stroke without Python-side arc drawing at each vertex.
     joint = None if compact else "curve"
     full_line = bool(route.line and route.legs) and (saved or all(leg.road for leg in route.legs))
     if full_line:
-        lines = route.visible_lines(*bounds) if bounds and len(route.line) > 65 else (route.line,)
-        for line in lines:
-            projected = (project(*point[:2]) for point in line)
-            if compact:
+        for line, needs_compaction in centerline_paths(route, bounds, view_bounds, scale, compact):
+            projected = (project(point[0], point[1]) for point in line)
+            if needs_compaction:
                 point = next(projected)
                 on_screen = [point]
                 for point in projected:
@@ -494,8 +504,8 @@ def draw_route(draw, route, project, width, height, drift_guide, saved, font, se
                                    (a[0] + (b[0] - a[0]) * v, a[1] + (b[1] - a[1]) * v)),
                                   fill=color, width=2)
                 travel += length
-        if drift_guide and leg.guide:
-            for run in leg.guide_runs:
+        if drift_guide:
+            for run in leg.visible_guides(view_bounds):
                 draw.line([project(p[0], p[1]) for p in run], fill=GUIDE_COLOR, width=2)
     for i, p in enumerate(() if saved else route.waypoints):
         x, y = project(*p[:2])
@@ -733,8 +743,13 @@ def draw_map(size, pose, rotation, zoom, scene, roads, trail, metric=True, cente
                 map_image.alpha_composite(label, (int(tx), int(ty)))
     if route:
         radius = (math.hypot(w, h) / 2 + 8) / scale
+        cosine, sine = abs(math.cos(rotation)), abs(math.sin(rotation))
+        horizontal = (w * cosine / 2 + h * sine / 2 + 8) / scale
+        vertical = (w * sine / 2 + h * cosine / 2 + 8) / scale
         draw_route(draw, route, at, w, h, drift_guide, saved_route, font, selected_waypoint,
-                   bounds=(x - radius, y - radius, x + radius, y + radius), compact=compact_route)
+                   bounds=(x - radius, y - radius, x + radius, y + radius),
+                   view_bounds=(x - horizontal, y - vertical, x + horizontal, y + vertical),
+                   scale=scale, compact=compact_route)
     if pose:
         px, py = at(pose.x, pose.y)
         arrow = vehicle_arrow(px, py, pose.heading - rotation)

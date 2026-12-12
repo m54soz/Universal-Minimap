@@ -1,6 +1,6 @@
 """Per-level route storage and geometry for the standalone route editor."""
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from functools import cached_property
@@ -552,6 +552,40 @@ class RoadGraph:
         return [point for point, _ in groupby(reversed(route))]
 
 
+@dataclass(frozen=True)
+class Polyline:
+    points: tuple[Point, ...]
+
+    @cached_property
+    def sections(self):
+        sections = []
+        for start in range(0, len(self.points) - 1, 64):
+            stop = min(len(self.points), start + 65)
+            x, y, *_ = zip(*self.points[start:stop])
+            sections.append((start, stop, min(x), min(y), max(x), max(y)))
+        return sections
+
+    def visible_ranges(self, bounds):
+        if bounds is None:
+            yield 0, len(self.points)
+            return
+        left, bottom, right, top = bounds
+        start = end = None
+        for first, last, west, south, east, north in self.sections:
+            if west <= right and east >= left and south <= top and north >= bottom:
+                start = first if start is None else start
+                end = last
+            elif start is not None:
+                yield start, end
+                start = end = None
+        if start is not None:
+            yield start, end
+
+    def visible_lines(self, bounds):
+        for start, stop in self.visible_ranges(bounds):
+            yield self.points[start:stop]
+
+
 @dataclass
 class Leg:
     points: list[Point]
@@ -560,7 +594,12 @@ class Leg:
     guide: list[Point] | None
 
     @cached_property
-    def guide_runs(self):
+    def guide_bounds(self):
+        x, y, *_ = zip(*self.guide)
+        return min(x), min(y), max(x), max(y)
+
+    @cached_property
+    def guide_strokes(self):
         runs = []
         run = []
         guide = self.guide or ()
@@ -570,11 +609,22 @@ class Leg:
                     run.append(a)
                 run.append(b)
             elif run:
-                runs.append(run)
+                runs.append(Polyline(tuple(run)))
                 run = []
         if run:
-            runs.append(run)
-        return runs
+            runs.append(Polyline(tuple(run)))
+        return tuple(runs)
+
+    def visible_guides(self, bounds):
+        if not self.guide:
+            return
+        if bounds is not None:
+            left, bottom, right, top = bounds
+            west, south, east, north = self.guide_bounds
+            if west > right or east < left or south > top or north < bottom:
+                return
+        for stroke in self.guide_strokes:
+            yield from stroke.visible_lines(bounds)
 
 
 @dataclass
@@ -587,25 +637,42 @@ class Plan:
     vertices: tuple[int, ...] = ()
 
     @cached_property
-    def line_sections(self):
-        sections = []
-        for start in range(0, len(self.line) - 1, 64):
-            stop = min(len(self.line), start + 65)
-            x, y, *_ = zip(*self.line[start:stop])
-            sections.append((start, stop, min(x), min(y), max(x), max(y)))
-        return sections
+    def centerline(self):
+        return Polyline(self.line)
 
-    def visible_lines(self, left, bottom, right, top):
-        start = end = None
-        for first, last, west, south, east, north in self.line_sections:
-            if west <= right and east >= left and south <= top and north >= bottom:
-                start = first if start is None else start
-                end = last
-            elif start is not None:
-                yield self.line[start:end]
-                start = end = None
-        if start is not None:
-            yield self.line[start:end]
+    @cached_property
+    def driving_strokes(self):
+        return OrderedDict()
+
+    def driving_stroke(self, first, last, scale):
+        """Reuse the driving view's existing one-pixel spacing at this scale."""
+        key = first, last, scale
+        cached = self.driving_strokes
+        if key in cached:
+            cached.move_to_end(key)
+            return cached[key]
+        stroke = compact_stroke(self.line[first:last], 1 / (scale * scale))
+        cached[key] = stroke
+        if len(cached) > 8:
+            cached.popitem(last=False)
+        return stroke
+
+
+def compact_stroke(points, minimum):
+    # Projection preserves distances up to a uniform scale. At an exact pixel
+    # tie, let the renderer apply its original screen-space comparison.
+    kept = [points[0]]
+    epsilon = minimum * 1e-8
+    for point in points[1:]:
+        dx, dy = point[0] - kept[-1][0], point[1] - kept[-1][1]
+        squared = dx * dx + dy * dy
+        if abs(squared - minimum) <= epsilon:
+            return None
+        if squared >= minimum:
+            kept.append(point)
+    if points[-1][:2] != kept[-1][:2]:
+        kept.append(points[-1])
+    return Polyline(tuple(kept))
 
 
 def sample(points):
