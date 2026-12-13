@@ -2,7 +2,7 @@
 
 This companion window displays your own vehicle's position while you play BeamNG.drive, including BeamMP. It runs outside the game's HUD and uses BeamNG's built-in MotionSim output. The server does not need the Universal Minimap ZIP for this version.
 
-**Universal-Minimap-Setup.exe** installs the Windows x64 overlay with its Python runtime and dependencies. See **READ ME.txt** for first-run setup.
+**Universal-Minimap-Setup.exe** downloads and verifies the Windows x64 overlay and its runtime before installing them. Keep an internet connection during Setup. See **READ ME.txt** for first-run setup.
 
 1. In BeamNG, open **Options → Other → Protocols** and enable **MotionSim UDP protocol**. Use address **127.0.0.1** and leave the port at **4444** for a default setup. The minimap reads the saved port when it opens. After changing the port in BeamNG, close the minimap with **×** and reopen it. Use `--udp-port` to override detection.
 2. Use **Borderless** or **Windowed** display mode so Windows can place the overlay over the game. The overlay hides while BeamNG’s Escape menu is open or another app has focus. It returns when you resume driving with BeamNG in front.

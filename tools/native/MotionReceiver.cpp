@@ -13,10 +13,16 @@
 
 namespace {
 constexpr std::size_t motion_size = 88;
+constexpr double heading_window = .014;
+constexpr double max_heading_window = .060;
 
 struct ReceivedMotion {
     double timestamp;
     std::array<unsigned char, motion_size> packet;
+};
+
+struct RecentMotion {
+    ReceivedMotion previous, latest, heading_anchor;
 };
 
 #ifdef UMM_TELEMETRY_TRACE
@@ -72,6 +78,23 @@ public:
         return true;
     }
 
+    bool recent(double after, RecentMotion& out) {
+        std::lock_guard<std::mutex> guard(samples);
+        if (latest.timestamp <= after || motion_count < 2) return false;
+        out = {past(1), latest, {}};
+        if (latest.timestamp - out.previous.timestamp < heading_window) {
+            for (std::size_t offset = 2; offset < std::min(motion_count, history.size()); ++offset) {
+                const auto& candidate = past(offset);
+                const double age = latest.timestamp - candidate.timestamp;
+                if (age >= heading_window) {
+                    if (age <= max_heading_window) out.heading_anchor = candidate;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
 #ifdef UMM_TELEMETRY_TRACE
     unsigned trace(ReceiptTrace* out, unsigned capacity) {
         std::lock_guard<std::mutex> guard(samples);
@@ -89,10 +112,16 @@ private:
     std::thread worker;
     std::mutex samples;
     ReceivedMotion latest{};
+    std::array<ReceivedMotion, 16> history{};
+    std::size_t motion_count = 0;
 #ifdef UMM_TELEMETRY_TRACE
     std::array<ReceiptTrace, 512> receipts{};
     unsigned total = 0;
 #endif
+
+    const ReceivedMotion& past(std::size_t offset) const {
+        return history[(motion_count - offset - 1) % history.size()];
+    }
 
     void receive() {
         const WSAEVENT handles[] = {stop, pending};
@@ -116,6 +145,7 @@ private:
                 std::lock_guard<std::mutex> guard(samples);
                 latest.timestamp = static_cast<double>(stamp.QuadPart) / frequency;
                 std::memcpy(latest.packet.data(), data, motion_size);
+                history[motion_count++ % history.size()] = latest;
                 available = true;
 #ifdef UMM_TELEMETRY_TRACE
                 float tag;
@@ -135,6 +165,18 @@ extern "C" __declspec(dllexport) MotionReader* minimap_motion_start(SOCKET sourc
 
 extern "C" __declspec(dllexport) int minimap_motion_take(MotionReader* reader, ReceivedMotion* sample) {
     return reader && sample && reader->take(*sample);
+}
+
+extern "C" __declspec(dllexport) int minimap_motion_recent(MotionReader* reader, double after, ReceivedMotion* pair) {
+    RecentMotion motion{};
+    if (!reader || !pair || !reader->recent(after, motion)) return 0;
+    pair[0] = motion.previous;
+    pair[1] = motion.latest;
+    return 1;
+}
+
+extern "C" __declspec(dllexport) int minimap_motion_recent_with_history(MotionReader* reader, double after, RecentMotion* motion) {
+    return reader && motion && reader->recent(after, *motion);
 }
 
 extern "C" __declspec(dllexport) void minimap_motion_stop(MotionReader* reader) { delete reader; }

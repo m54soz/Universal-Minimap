@@ -1,22 +1,31 @@
 # Build and test on Windows x64
 
-Use the .NET Framework C# compiler and a CPython installation with Tcl/Tk and Pillow. Reuse a prepared runtime ZIP containing `runtimes/win-x64-YYYYMMDD` or use the commands below to create one. For the native renderer, run them from a Visual Studio x64 Native Tools Command Prompt with the Windows SDK installed. Keep the Python and Pillow license notices in the runtime.
+Use CPython with Tcl/Tk and Pillow to run the tests. Windows Setup also needs the .NET Framework C# compiler. Use the Visual Studio x64 Native Tools Command Prompt with the Windows SDK to rebuild changed native DLLs. Reuse the exact prepared runtime when its files have not changed.
 
 ```powershell
-tools\build_windows_native.cmd
-python tools/prepare_windows_runtime.py --python-home C:\Path\To\Python --native-dir dist\native --output dist\windows-runtime.zip
-python tools/build_windows_setup.py --runtime-zip dist\windows-runtime.zip
 python -m unittest discover -s overlay -p "test_overlay.py"
+tools\build_windows_native.cmd
+python tools/prepare_windows_runtime.py --python-home C:\Path\To\Python --native-dir dist\native --revision YYYYMMDD --output dist\windows-runtime.zip
 ```
 
-The default build embeds the app and runtime for offline testing. Omit the native build command and `--native-dir` if you need a software-renderer test build.
+## Routine app update
 
-## Publish a Setup update
+Save the public `updates/windows-x64.json` from `windows-app-updates` as `dist/active-index.json`. Pass the next build number and the exact runtime used by the current Setup. The builder checks that the core matches the active feed.
 
-Create a numbered GitHub Release only when a core Setup file changes or Setup adds or removes a required file. Use the tag format `windows-YYYY-MM-DD-rN`. Increase the numeric build passed to `--release` and include it in the release notes. Use a new runtime folder version when runtime files change so Setup can install it alongside the previous runtime.
+```powershell
+python tools/build_windows_setup.py --app-only --runtime-zip dist\windows-runtime.zip --release BUILD_NUMBER --active-index dist\active-index.json --app-output-dir dist\app
+```
 
-Use the download installer for distribution. Pass `--payload-url` with the public HTTPS URL of the payload and `--payload-output` with a local ZIP path. Publish the ZIP at that exact URL. Setup verifies its SHA-256 before installing the app and runtime. Setup should contain the bootstrap and its required resources. The app fetches or generates additional data locally.
+Commit the ZIP and `windows-x64.json` together under `updates/` on `windows-app-updates`. Keep previous ZIPs available for clients with a cached index. The client checks size, SHA-256 and build metadata before applying a bundle. Verify **Updates** and the launcher against an older build on the same core.
 
-Use `--app-output-dir dist` to generate the versioned app archive. The installed updater currently discovers it in the latest GitHub Setup release and checks GitHub's SHA-256 digest before applying it. A separate update feed for ordinary app changes is tracked in [issue #1](https://github.com/m54soz/Universal-Minimap/issues/1). Until the installed updater can use that feed, keep app-only changes out of new Setup releases.
+## Numbered Windows Setup release
+
+Create a numbered Setup release when the installer, its required files, or the Windows runtime change. Increment the runtime directory revision when its files change. Retain the Python and Pillow license notices in the runtime.
+
+```powershell
+python tools/build_windows_setup.py --runtime-zip dist\windows-runtime.zip --setup-tag windows-YYYY-MM-DD-rN --release BUILD_NUMBER --app-output-dir dist\app
+```
+
+Attach `Universal-Minimap-Setup.exe` and the exact `Universal-Minimap-Setup-payload.zip` to the matching GitHub release. Setup embeds the SHA-256 expected for that download. For the first release migrating older installs, also attach the matching `Universal-Minimap-App-*.zip` so the previous updater can show that new Setup is required. Publish the app bundle and index on `windows-app-updates` as well. Verify a fresh install and upgrade in isolated profiles. For offline installer development, `--embedded` builds an unversioned local test installer.
 
 Review the repository guides and update relevant issues when working on GitHub. Keep issues about confirmed failures and planned changes current, and close them when the fix is verified.

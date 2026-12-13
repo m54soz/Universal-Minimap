@@ -2,6 +2,8 @@
 
 from argparse import ArgumentParser
 from ast import Assign, Name, literal_eval, parse
+from contextlib import nullcontext
+from dataclasses import asdict
 from hashlib import sha256
 import json
 import os
@@ -18,8 +20,10 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "overlay"
 RUNTIME_DIR = re.compile(r"runtimes/(win-x64-[0-9]{8})/(.+)")
+SETUP_TAG = re.compile(r"windows-[0-9]{4}-[0-9]{2}-[0-9]{2}(?:-r[1-9][0-9]*)?")
+SETUP_PAYLOAD = "Universal-Minimap-Setup-payload.zip"
 sys.path.insert(0, str(SOURCE))
-from app_updates import CORE_MODULES, RELEASE_FILE
+from app_updates import AppBuild, CORE_MODULES, MAX_BUNDLE, RELEASE_FILE, REPOSITORY, parse_update_index
 
 
 def install_files():
@@ -29,13 +33,14 @@ def install_files():
                                                    for target in node.targets))
 
 
-def write_payload(runtime_zip, target, release=None, update_dir=None):
-    def store(name, data):
-        # Fixed metadata makes the release payload reproducible for the same inputs.
-        entry = ZipInfo(name, (2020, 1, 1, 0, 0, 0))
-        entry.compress_type = ZIP_DEFLATED
-        archive.writestr(entry, data, compresslevel=9)
+def store(archive, name, data):
+    # Fixed metadata makes both archives reproducible for the same inputs.
+    entry = ZipInfo(name, (2020, 1, 1, 0, 0, 0))
+    entry.compress_type = ZIP_DEFLATED
+    archive.writestr(entry, data, compresslevel=9)
 
+
+def write_payload(runtime_zip, target, release=None, update_dir=None, active=None):
     core = sha256()
     app_sources = {}
 
@@ -43,9 +48,10 @@ def write_payload(runtime_zip, target, release=None, update_dir=None):
         core.update(name.encode("utf-8") + b"\0" + sha256(data).digest())
 
     for name in ("WindowsSetup.cs", "WindowsSetup.manifest"):
-        add_core(name, (Path(__file__).with_name(name)).read_bytes())
+        add_core(name, (Path(__file__).with_name(name)).read_bytes().replace(b"\r\n", b"\n"))
 
-    with ZipFile(runtime_zip) as source, ZipFile(target, "w") as archive:
+    setup_archive = ZipFile(target, "w") if target is not None else nullcontext()
+    with setup_archive as archive, ZipFile(runtime_zip) as source:
         runtimes = []
         for entry in source.infolist():
             expected = RUNTIME_DIR.fullmatch(entry.filename)
@@ -66,26 +72,42 @@ def write_payload(runtime_zip, target, release=None, update_dir=None):
             raise ValueError("The runtime must include python.exe, pythonw.exe, and its license.")
         for filename in sorted(install_files()):
             content = (SOURCE / filename).read_bytes()
+            if filename.endswith((".py", ".cmd", ".txt", ".md")):
+                content = content.replace(b"\r\n", b"\n")
+            if filename.endswith(".cmd"):
+                content = content.replace(b"\n", b"\r\n")
             if filename.endswith(".py"):
                 compile(content, filename, "exec")
                 if filename not in CORE_MODULES:
                     app_sources[filename] = content
             if filename in CORE_MODULES or filename.endswith((".cmd", ".ico")):
                 add_core(filename, content)
-            store(filename, content)
+            if archive is not None:
+                store(archive, filename, content)
         for filename in sorted(runtimes):
             content = source.read(filename)
             add_core(filename, content)
-            store(filename, content)
+            if archive is not None:
+                store(archive, filename, content)
         if release is not None:
-            build = json.dumps({"core": core.hexdigest(), "version": release}).encode("ascii")
-            store(RELEASE_FILE, build)
+            build = AppBuild(core.hexdigest(), release)
+            build_json = json.dumps(asdict(build)).encode("ascii")
+            if archive is not None:
+                store(archive, RELEASE_FILE, build_json)
     if update_dir is not None:
+        if active is not None and (build.core != active.core or build.version <= active.version):
+            raise ValueError("An app-only update requires the current Setup core and a newer app build number.")
         update_dir.mkdir(parents=True, exist_ok=True)
-        with ZipFile(update_dir / f"Universal-Minimap-App-{core.hexdigest()}-{release}.zip", "w") as archive:
-            store(RELEASE_FILE, build)
+        bundle = update_dir / build.bundle_name
+        with ZipFile(bundle, "w") as archive:
+            store(archive, RELEASE_FILE, build_json)
             for filename, content in app_sources.items():
-                store(filename, content)
+                store(archive, filename, content)
+        data = bundle.read_bytes()
+        if len(data) > MAX_BUNDLE:
+            raise ValueError("The app bundle exceeds the download limit.")
+        index = {"schema": 1, "app": {**asdict(build), "size": len(data), "sha256": sha256(data).hexdigest()}}
+        (update_dir / "windows-x64.json").write_text(json.dumps(index, indent=2) + "\n", encoding="utf-8")
     return version
 
 
@@ -94,15 +116,42 @@ def main():
     parser.add_argument("--runtime-zip", type=Path, required=True,
                         help="Trusted Windows ZIP containing a prepared runtimes/win-x64-YYYYMMDD directory")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/Universal-Minimap-Setup.exe")
-    parser.add_argument("--payload-url", help="Optional public HTTPS URL for the separately published payload ZIP")
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument("--setup-tag", help="Public versioned Windows Setup release tag")
+    delivery.add_argument("--payload-url", help="Explicit HTTPS address for a test download installer")
+    delivery.add_argument("--embedded", action="store_true", help="Embed the payload in an unversioned local test installer")
+    delivery.add_argument("--app-only", action="store_true", help="Generate a compatible app bundle and index without compiling Setup")
     parser.add_argument("--payload-output", type=Path, help="Write the exact ZIP that the download installer will verify")
     parser.add_argument("--release", type=int, help="Increasing public release number for in-app updates")
-    parser.add_argument("--app-output-dir", type=Path, help="Write the app-only update ZIP for the same release")
+    parser.add_argument("--app-output-dir", type=Path, help="Write the app bundle ZIP and update index")
+    parser.add_argument("--active-index", type=Path, help="Published index to check before building an app-only update")
     options = parser.parse_args()
     if options.release is not None and not 0 < options.release < 10 ** 14:
         parser.error("Release number must be positive and at most 14 digits.")
     if options.app_output_dir and options.release is None:
         parser.error("--app-output-dir requires --release.")
+    if options.app_only:
+        if not options.app_output_dir or not options.active_index or options.payload_output:
+            parser.error("--app-only requires --release, --app-output-dir, and --active-index.")
+        try:
+            active = parse_update_index(json.loads(options.active_index.read_bytes())).build
+            write_payload(options.runtime_zip, None, options.release, options.app_output_dir, active)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        return 0
+    if options.active_index:
+        parser.error("--active-index is only used with --app-only.")
+    if options.setup_tag:
+        if not SETUP_TAG.fullmatch(options.setup_tag) or options.release is None:
+            parser.error("Use a windows-YYYY-MM-DD or windows-YYYY-MM-DD-rN tag and a --release number.")
+        options.payload_url = f"https://github.com/{REPOSITORY}/releases/download/{options.setup_tag}/{SETUP_PAYLOAD}"
+        options.payload_output = options.payload_output or options.output.parent / SETUP_PAYLOAD
+        if options.payload_output.name != SETUP_PAYLOAD:
+            parser.error(f"The public Setup payload must be named {SETUP_PAYLOAD}.")
+    elif options.release is not None:
+        parser.error("A versioned Setup build requires --setup-tag. Use --app-only for routine app updates.")
+    elif not options.payload_url and not options.embedded:
+        parser.error("Choose --setup-tag for a release, --payload-url for a test download or --embedded for a local-only test.")
     if options.payload_url:
         url = urlsplit(options.payload_url)
         if url.scheme != "https" or not url.hostname or url.username or url.password or url.fragment or url.query:
@@ -130,7 +179,7 @@ def main():
                      f"/win32manifest:{Path(__file__).with_name('WindowsSetup.manifest')}",
                      f"/win32icon:{SOURCE / 'Universal Minimap.ico'}",
                      f"/resource:{config},setup.config"]
-        if not options.payload_url:
+        if options.embedded:
             arguments.append(f"/resource:{payload},setup.payload")
         subprocess.run([*arguments, str(Path(__file__).with_name("WindowsSetup.cs"))], check=True)
         program.replace(output)

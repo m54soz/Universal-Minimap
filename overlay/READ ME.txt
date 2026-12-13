@@ -1,7 +1,8 @@
 UNIVERSAL MINIMAP FOR WINDOWS x64
 
 INSTALLATION
-1. Double-click Universal-Minimap-Setup.exe.
+1. Double-click Universal-Minimap-Setup.exe while connected to the internet.
+   Setup downloads and verifies the required files.
 2. Setup installs into %USERPROFILE%\Documents\universal-minimap. Click
    Launch Universal Minimap when it finishes. App updates install automatically
    while it runs. Get new Setup appears when a new installer is required.

@@ -6,7 +6,7 @@ A standalone Windows overlay for single-player and BeamMP. The minimap uses Moti
 
 Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minimap/releases/latest/download/Universal-Minimap-Setup.exe) from the current release.
 
-1. Run **Universal-Minimap-Setup.exe**. It installs the minimap and its Windows runtime into `%USERPROFILE%\Documents\universal-minimap`.
+1. Run **Universal-Minimap-Setup.exe** while online. Setup downloads and verifies the minimap and its Windows runtime, then installs them into `%USERPROFILE%\Documents\universal-minimap`.
 2. Click **Launch Universal Minimap** when setup finishes. Setup closes and opens the Relay account screen. The first launch creates a **Universal Minimap** desktop shortcut.
 3. In BeamNG, set the display to **Borderless** or **Windowed**. Enable **MotionSim UDP protocol** in **Options → Other → Protocols** and use **127.0.0.1** on port **4444**.
 4. Enter a vehicle. Use **[** and **]** to zoom, or hold **2** and scroll. Use **Preview** for the large map and **Drift Route** to create or edit a route.
@@ -16,6 +16,7 @@ Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minim
 ## Features
 
 - Vehicle-up and north-up maps, with optional Camera Up in single-player.
+- Vehicle Up uses MotionSim yaw and heading history to follow quick drift transitions. The driving HUD keeps the detailed road and route layers visible as it moves.
 - Roads, terrain, landmarks, mph, and an accurate scale. Map geometry is cached for reuse. The overlay hides behind other windows and while the BeamNG pause menu is open.
 - A large pannable map, route editing with up to 50 waypoints, and saved versions you can restore. Saved routes retain their name, coordinates and exact path.
 - Single-player road chevrons and **Go to start** through BeamNG's optional MCP server. Choose route arrows, drift-line arrows or both.
@@ -30,7 +31,7 @@ The [legacy HUD app](LEGACY-HUD.md) installs inside BeamNG as a mod. Its drift e
 
 ## Updates and issues
 
-Open **Updates** in the minimap to check for a compatible app update. Download a new Setup when the minimap asks for one. The [issue tracker](https://github.com/m54soz/Universal-Minimap/issues) lists confirmed problems and work in progress.
+Open **Updates** in the minimap to check for a compatible app update. Routine app builds use the separate Windows update feed. A numbered Setup release is issued when the installer, Windows runtime, or required setup files change. Install the current Setup once to move an older installation onto the new update feed. The [issue tracker](https://github.com/m54soz/Universal-Minimap/issues) lists confirmed problems and work in progress.
 
 ## Build from source
 

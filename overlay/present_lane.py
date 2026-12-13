@@ -16,6 +16,9 @@ from render import AnimatedDrivingMap, DrivingTextureOverlap, NativeTrail, PAPER
 from region_motion_bounds import covers_motion
 
 ZOOM_TEXTURE_LIMIT = 24 * 1024 * 1024
+MOTION_POLL_SECONDS = .006
+MOTION_HANDOFF_DELAY = .012
+MOTION_HANDOFF_LIMIT = .085
 
 
 def same_map_and_route(prior, scope):
@@ -51,6 +54,51 @@ class Frame:
     motion: tuple
     revision: tuple
     texture: TextureSource | None = None
+
+    @property
+    def motion_context(self):
+        return self.revision[0]
+
+    def continue_same_packet(self, displayed):
+        if self.motion_context != displayed.motion_context or self.scope != displayed.scope:
+            return self
+        view = displayed.view
+        if self.region is not displayed.region and not self.region.covers_view(*view.center, *view.world_half_extents):
+            return self
+        return replace(self, view=view, heading=displayed.heading, speed=displayed.speed,
+                       motion=displayed.motion, revision=displayed.revision)
+
+    def with_recent_motion(self, samples, stamp):
+        previous, latest, *history = samples
+        received, orientation, camera_stamp = self.motion_context
+        if received is None or camera_stamp is not None or orientation not in ("vehicle", "north"):
+            return None
+        elapsed = latest.received_at - received
+        age = stamp - latest.received_at
+        if not 0 < elapsed <= MOTION_HANDOFF_LIMIT or not 0 <= age <= .035:
+            return None
+        old_pose, pose = self.motion[3], latest.pose
+        distance = math.dist((old_pose.x, old_pose.y, old_pose.z), (pose.x, pose.y, pose.z))
+        turn = abs(math.remainder(pose.heading - old_pose.heading, math.tau))
+        expected = max(old_pose.speed, pose.speed) * elapsed
+        if distance > max(4, expected * 2.5 + 2) or turn > .05 + 4 * math.pi * elapsed:
+            return None
+        interval = self.motion[2]
+        anchor = history[0] if history else None
+        older = (anchor.pose, latest.received_at - anchor.received_at) if anchor is not None else None
+        rate = pose.heading_rate_since(previous.pose, latest.received_at - previous.received_at, older)
+        if pose.speed < .25 and abs(rate) < .1:
+            return None
+        projected = pose.for_display(age, rate, interval)
+        rotation = projected.heading if orientation == "vehicle" else self.view.rotation
+        view = replace(self.view, center=(projected.x, projected.y), rotation=rotation)
+        if not self.region.covers_view(*view.center, *view.world_half_extents):
+            return None
+        view_rate = rate if orientation == "vehicle" else 0.0
+        context = latest.received_at, orientation, None
+        return replace(self, view=view, heading=projected.heading - rotation, speed=round(pose.speed * 2.236936),
+                       motion=(stamp, age, interval, pose, view_rate, None),
+                       revision=(context, pose, view_rate, interval))
 
 
 def eligible_processors():
@@ -89,7 +137,7 @@ def steady_motion_limit(previous, current, interval, view):
     old_stamp, old_pose, old_rate = previous
     stamp, pose, rate = current
     elapsed = stamp - old_stamp
-    if not .012 <= elapsed <= .105 or not .018 <= interval <= .075 or pose.speed < 1:
+    if not .004 <= elapsed <= .105 or not .003 <= interval <= .075 or pose.speed < 1:
         return 0.
     vx, vy = pose.velocity
     old_vx, old_vy = old_pose.velocity
@@ -100,7 +148,9 @@ def steady_motion_limit(previous, current, interval, view):
     linear = math.hypot(vx - old_vx, vy - old_vy) * view.scale
     turning = abs(rate - old_rate) * math.hypot(*view.size) / 2
     acceleration = (linear + turning) / elapsed
-    maximum = min(.130, 3 * interval)
+    # A reliable high-rate feed can still lose multiple samples to scheduling.
+    # Keep the same pixel-error limit when coasting across that shorter gap.
+    maximum = min(.130, max(.065, 3 * interval))
     # Use at most one screen pixel of estimated error over the extra interval.
     if acceleration:
         maximum = min(maximum, math.sqrt(2 / acceleration))
@@ -150,8 +200,10 @@ class PresentationLane:
     def __init__(self, window, size, target_type=AnimatedHudTarget):
         self.condition = Condition()
         self.pending = self.completed = self.error = None
+        self.motion_source = None
         self.stopped = False
         self.replaced = self.drawn = 0
+        self.motion_updates = 0
         self.extensions = 0
         self.software = None
         self.completion_times = deque(maxlen=4096)
@@ -171,6 +223,12 @@ class PresentationLane:
         with self.condition:
             return self.completed, self.error
 
+    def set_motion_source(self, receiver):
+        if receiver is not self.motion_source:
+            with self.condition:
+                self.motion_source = receiver
+                self.condition.notify()
+
     def close(self):
         with self.condition:
             self.stopped = True
@@ -184,15 +242,58 @@ class PresentationLane:
         painter.target = painter.region = painter.last_prediction = None
         painter.sprites = OrderedDict()
         painter.native_trail = NativeTrail()
+        last_window_frame = latest_frame = None
+        latest_followed_receiver = False
         try:
             painter.target = target_type(window, size)
             self.software = painter.target.software
             while True:
                 with self.condition:
-                    self.condition.wait_for(lambda: self.stopped or self.pending is not None)
+                    follow_motion = self.motion_source is not None and last_window_frame is not None
+                    self.condition.wait_for(lambda: self.stopped or self.pending is not None,
+                                            timeout=MOTION_POLL_SECONDS if follow_motion else None)
                     if self.stopped:
                         return
                     frame, self.pending = self.pending, None
+                    receiver = self.motion_source
+                tracked = frame is None
+                new_receiver_sample = tracked
+                stamp = perf_counter()
+                if tracked:
+                    if receiver is None or latest_frame is None or last_window_frame is None:
+                        continue
+                    elapsed = stamp - last_window_frame.motion[0]
+                    if elapsed > MOTION_HANDOFF_LIMIT:
+                        last_window_frame = None
+                        continue
+                    received = latest_frame.motion_context[0]
+                    if elapsed < MOTION_HANDOFF_DELAY or received is None:
+                        continue
+                    pair = receiver.recent_after(received)
+                    frame = latest_frame.with_recent_motion(pair, stamp) if pair is not None else None
+                    if frame is None:
+                        continue
+                    with self.condition:
+                        if self.stopped or self.pending is not None or receiver is not self.motion_source:
+                            continue
+                else:
+                    last_window_frame = frame
+                    if receiver is not None and latest_frame is not None and frame.scope == latest_frame.scope:
+                        received, orientation, camera = frame.motion_context
+                        previous, last_orientation, last_camera = latest_frame.motion_context
+                        if (latest_followed_receiver and received is not None
+                                and frame.motion_context == latest_frame.motion_context):
+                            frame = frame.continue_same_packet(latest_frame)
+                            tracked = frame.motion is latest_frame.motion
+                        elif (received is not None and previous is not None and received < previous
+                              and orientation == last_orientation and camera == last_camera):
+                            pair = receiver.recent_after(received)
+                            current = frame.with_recent_motion(pair, stamp) if pair is not None else None
+                            if current is None and frame.region is latest_frame.region:
+                                continue
+                            if current is not None:
+                                frame = current
+                                tracked = new_receiver_sample = True
                 if frame.region is not painter.region:
                     if frame.texture is None:
                         painter.target.stage(frame.region, painter.region)
@@ -204,7 +305,10 @@ class PresentationLane:
                 painter.draw(frame.view, frame.heading, frame.speed, frame.scene, frame.trail)
                 with self.condition:
                     self.completed = frame
+                    latest_frame = frame
+                    latest_followed_receiver = tracked
                     self.drawn += 1
+                    self.motion_updates += new_receiver_sample
                     self.extensions = painter.extensions
                     self.completion_times.append(perf_counter())
                     self.condition.notify_all()
@@ -225,6 +329,7 @@ class ThreadedDrivingMap(AnimatedDrivingMap):
         self.presentation = None
         self.driver_change = None
         self.texture = None
+        self.motion_source = None
         self.previous_zoom = None
         self.software = False
         self.software_available = True
@@ -242,9 +347,20 @@ class ThreadedDrivingMap(AnimatedDrivingMap):
             self.target = self.presentation
             self.resize_size, self.resize_since = size, perf_counter()
 
-    @staticmethod
-    def start_driver(widget, size, software):
-        return PresentationLane(widget.winfo_id(), size, partial(AnimatedHudTarget, software=software))
+    def start_driver(self, widget, size, software):
+        lane = PresentationLane(widget.winfo_id(), size, partial(AnimatedHudTarget, software=software))
+        lane.set_motion_source(self.motion_source)
+        return lane
+
+    def set_motion_source(self, receiver):
+        receiver = receiver if getattr(receiver, "supports_recent_motion", False) else None
+        if receiver is self.motion_source:
+            return
+        self.motion_source = receiver
+        if self.presentation is not None:
+            self.presentation.set_motion_source(receiver)
+        if self.driver_change is not None:
+            self.driver_change.lane.set_motion_source(receiver)
 
     def present(self, scope, view, pose, scene, roads, trail, route, drift_guide):
         if self.previous_zoom is not None and not same_map_and_route(self.previous_zoom[0], scope):

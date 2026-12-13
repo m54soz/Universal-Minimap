@@ -96,6 +96,41 @@ class Pose:
     speed: float
     heading: float
     velocity: tuple[float, float] = (0.0, 0.0)
+    yaw_rate: float | None = None
+
+    def heading_rate_since(self, previous: "Pose", elapsed: float,
+                           anchor: tuple["Pose", float] | None = None) -> float:
+        rate = self._heading_rate(previous, elapsed)
+        if anchor is not None and elapsed < .014:
+            anchor_pose, span = anchor
+            if .014 <= span <= .060:
+                anchored = self._heading_rate(anchor_pose, span)
+                if (self.yaw_rate is not None and (anchored == self.yaw_rate
+                        or (elapsed < .008 and not rate and anchored * self.yaw_rate > 0))):
+                    return anchored
+        return rate
+
+    def _heading_rate(self, previous: "Pose", elapsed: float) -> float:
+        if not 0.0025 <= elapsed <= 0.12:
+            return 0.0
+        turn = math.remainder(self.heading - previous.heading, math.tau)
+        current, before = self.yaw_rate, previous.yaw_rate
+        if current is not None and before is not None and elapsed <= 0.085:
+            if max(abs(current), abs(before)) >= 0.9:
+                # Use the current rotation rate during fast turns. The change
+                # in measured bearing must agree with both physical samples.
+                mean_rate = (current + before) / 2
+                disagreement = abs(turn - mean_rate * elapsed)
+                tolerance = math.radians(.35)
+                if disagreement <= tolerance + .23 * abs(turn):
+                    return current
+                # Arrival jitter affects the receipt clock. Only allow it when
+                # the observed rotation backs up the reported direction.
+                if (turn * mean_rate > 0 and abs(turn) >= .0025 * abs(mean_rate)
+                        and disagreement <= tolerance + .18 * abs(turn) + .008 * abs(mean_rate)):
+                    return current
+        rate = turn / elapsed
+        return rate if elapsed >= 0.005 and abs(rate) <= math.tau else 0.0
 
     def for_display(self, age: float, heading_rate: float = 0.0, sample_interval: float = 0.0) -> "Pose":
         # Fill short gaps between MotionSim samples. Route recording and
@@ -108,7 +143,7 @@ class Pose:
         if not dt or not (vx or vy or heading_rate):
             return self
         return Pose(self.x + vx * dt, self.y + vy * dt, self.z, self.speed,
-                    math.remainder(self.heading + heading_rate * dt, math.tau), self.velocity)
+                    math.remainder(self.heading + heading_rate * dt, math.tau), self.velocity, self.yaw_rate)
 
 
 def decode_motion(packet: bytes) -> Pose | None:
@@ -123,7 +158,10 @@ def decode_motion(packet: bytes) -> Pose | None:
     # The vehicle's model points along local -Y at zero yaw. Map bearings
     # start at +Y (north); vehicle bearing therefore has a half-turn offset.
     heading = math.remainder(yaw + math.pi, math.tau)
-    return Pose(x, y, z, math.hypot(vx, vy, vz), heading, (vx, vy))
+    # The BNG1 angular velocity has the same sign as the observed map bearing.
+    # Avoid projecting it while the vehicle is tipped.
+    yaw_rate = rest[11] if rest[5] >= 0.75 and abs(rest[11]) <= 4 * math.pi else None
+    return Pose(x, y, z, math.hypot(vx, vy, vz), heading, (vx, vy), yaw_rate)
 
 
 class MotionPortError(OSError):
@@ -140,6 +178,14 @@ class NativeMotionSample(ct.Structure):
     _fields_ = (("received_at", ct.c_double), ("packet", ct.c_ubyte * MOTION_PACKET.size))
 
 
+class NativeMotionPair(ct.Structure):
+    _fields_ = (("previous", NativeMotionSample), ("latest", NativeMotionSample))
+
+
+class NativeMotionHistory(ct.Structure):
+    _fields_ = (*NativeMotionPair._fields_, ("heading_anchor", NativeMotionSample))
+
+
 @lru_cache(maxsize=1)
 def motion_reader_library():
     if sys.platform == "win32":
@@ -151,6 +197,14 @@ def motion_reader_library():
             dll.minimap_motion_take.restype = ct.c_int
             dll.minimap_motion_stop.argtypes = (ct.c_void_p,)
             dll.minimap_motion_stop.restype = None
+            recent = getattr(dll, "minimap_motion_recent", None)
+            if recent is not None:
+                recent.argtypes = (ct.c_void_p, ct.c_double, ct.POINTER(NativeMotionPair))
+                recent.restype = ct.c_int
+            history = getattr(dll, "minimap_motion_recent_with_history", None)
+            if history is not None:
+                history.argtypes = (ct.c_void_p, ct.c_double, ct.POINTER(NativeMotionHistory))
+                history.restype = ct.c_int
             return dll
         except (AttributeError, OSError):
             pass
@@ -221,6 +275,29 @@ class MotionReceiver:
                 return None
         pose = decode_motion(bytes(item.packet))
         return MotionSample(pose, item.received_at) if pose is not None else None
+
+    @property
+    def supports_recent_motion(self):
+        return bool(self._native and hasattr(self._native_library, "minimap_motion_recent"))
+
+    def recent_after(self, received_at):
+        with self._lock:
+            if self._stop.is_set() or not self.supports_recent_motion:
+                return None
+            history = getattr(self._native_library, "minimap_motion_recent_with_history", None)
+            pair = NativeMotionHistory() if history else NativeMotionPair()
+            read = history or self._native_library.minimap_motion_recent
+            if not read(self._native, received_at, ct.byref(pair)):
+                return None
+        previous, latest = decode_motion(bytes(pair.previous.packet)), decode_motion(bytes(pair.latest.packet))
+        if previous is not None and latest is not None:
+            samples = MotionSample(previous, pair.previous.received_at), MotionSample(latest, pair.latest.received_at)
+            if history and pair.heading_anchor.received_at:
+                anchor = decode_motion(bytes(pair.heading_anchor.packet))
+                if anchor is not None:
+                    return (*samples, MotionSample(anchor, pair.heading_anchor.received_at))
+            return samples
+        return None
 
     def close(self):
         self._stop.set()

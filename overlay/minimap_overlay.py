@@ -1,6 +1,7 @@
 """Universal Minimap as a standalone Windows overlay."""
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from configparser import ConfigParser, Error as ConfigError
 from copy import copy
@@ -340,6 +341,7 @@ class Overlay:
         self.trail = DrivingTrail(400)
         self.last_pose = self.last_log = self.last_camera = self.last_render = 0.0
         self.pose_received_at = None
+        self.pose_heading_history = deque(maxlen=12)
         self.pose_sample_interval = 1 / 60
         self.pose_heading_rate = 0.0
         self.next_render = 0.0
@@ -821,6 +823,9 @@ class Overlay:
             self.map_preview.keys.poll()
         if self.software_surface and (self.keys.visible is False or self.map_preview):
             self.software_surface.hide()
+        hardware = getattr(self, "hardware_map", None)
+        if hardware is not None and (self.keys.visible is False or self.map_preview):
+            hardware.set_motion_source(None)
         if self.keys.visible and not was_visible:
             self.last_camera = 0.0
             self.invalidate()
@@ -952,6 +957,7 @@ class Overlay:
             if now - self.last_pose > 2.0:
                 self.pose = None
                 self.pose_received_at = None
+                self.pose_heading_history.clear()
                 self.pose_sample_interval = 1 / 60
                 self.pose_heading_rate = 0.0
                 self.camera_available = False
@@ -986,18 +992,23 @@ class Overlay:
         self.pose_heading_rate = 0.0
         if previous_pose is not None and previous_time is not None and not reset_view:
             elapsed = received - previous_time
+            anchor = None
+            if elapsed < .014:
+                anchor = next(((past, received - stamp) for stamp, past in reversed(self.pose_heading_history)
+                               if stamp <= received - .014), None)
+            self.pose_heading_rate = pose.heading_rate_since(previous_pose, elapsed, anchor)
             if 0.005 <= elapsed <= 0.12:
                 # A single delayed or coalesced UDP read should have little effect on the estimate.
                 self.pose_sample_interval += (elapsed - self.pose_sample_interval) * 0.25
-                rate = math.remainder(pose.heading - previous_pose.heading, math.tau) / elapsed
-                if abs(rate) <= math.tau:
-                    self.pose_heading_rate = rate
             elif elapsed > 0.12:
                 self.pose_sample_interval = 1 / 60
         else:
             self.pose_sample_interval = 1 / 60
+            self.pose_heading_history.clear()
         self.pose, self.last_pose = pose, now
         self.pose_received_at = None if reset_view else received
+        if not reset_view:
+            self.pose_heading_history.append((received, pose))
         if not self.trail:
             self.trail.append((pose.x, pose.y, True))
             return
@@ -1188,8 +1199,12 @@ class Overlay:
         camera_moving = (self.hardware_map is not None and not self.hardware_map.disabled and
                          self.orientation == "camera" and self.camera_available and self.camera_heading_rate and
                          time.perf_counter() - self.camera_received_at <= CAMERA_DISPLAY_LEAD)
-        moving = bool(not preview and self.pose and (self.pose.speed >= 0.25 or camera_moving)
+        vehicle_turning = self.orientation == "vehicle" and abs(self.pose_heading_rate) >= .1
+        moving = bool(not preview and self.pose and (self.pose.speed >= 0.25 or camera_moving or vehicle_turning)
                       and self.keys.visible is not False)
+        if self.hardware_map is not None:
+            follow = moving and self.orientation != "camera" and not (self.catalog and self.catalog.visible)
+            self.hardware_map.set_motion_source(self.receiver if follow else None)
         self.presentation_timer.set_active(moving)
         # Leave room for uploads and competing game work before the display refresh.
         if self.presentation_timer.active:

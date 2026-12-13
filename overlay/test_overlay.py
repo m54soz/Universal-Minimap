@@ -24,9 +24,11 @@ import sys
 import unittest
 from weakref import ref
 
-from app_updates import AppBuild, RELEASE_FILE, UpdateAsset, download_update, find_update, read_bundle
+from app_updates import (AppBuild, RELEASE_FILE, UPDATE_INDEX, UPDATE_ROOT, UpdateAsset, download_update,
+                         find_update, parse_update_index, read_bundle)
 from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, MOTION_PACKET, MotionPortError,
-                         MotionReceiver, Pose, decode_motion, load_level, previous_multiplayer_state, read_motion_settings)
+                         MotionReceiver, MotionSample, Pose, decode_motion, load_level, previous_multiplayer_state,
+                         read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
 from drift import (ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, Polyline, RoadGraph, Route, RouteStore, markers_for,
                    move_waypoint, plan_route, read_route, road_plan, route_start_pose, sample)
@@ -57,6 +59,7 @@ from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, dow
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
 from PIL import Image, ImageChops, ImageColor, ImageDraw
+from present_lane import Frame, steady_motion_limit
 from render import (AnimatedDrivingMap, DrivingTexture, DrivingViewport, HardwareDrivingMap, Layer, MapLayers, RoadRaster, draw_backdrop,
                     draw_map, draw_preview_outline, draw_route, draw_trail, driving_route_texture, grid_spacing_for, map_projection, paint_grid,
                     prepare_driving_texture, shift_preview_backdrop, terrain_layer)
@@ -183,6 +186,84 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(pose.for_display(0.05, sample_interval=0.05), replace(pose, x=21.5, y=28))
         self.assertEqual(pose.for_display(0.5, sample_interval=0.3),
                          pose.for_display(0.075, sample_interval=0.3))
+
+    def test_fast_turn_uses_current_yaw_rate_across_wrap_and_countersteer(self):
+        degrees = math.radians
+        before = Pose(20, 30, 120, 28, degrees(179), yaw_rate=degrees(500))
+        after = replace(before, heading=degrees(-179.35))
+        self.assertAlmostEqual(after.heading_rate_since(before, 0.0033), degrees(500))
+
+        before = replace(before, heading=degrees(174), yaw_rate=degrees(350))
+        after = replace(before, heading=degrees(175), yaw_rate=degrees(-250))
+        self.assertAlmostEqual(after.heading_rate_since(before, 0.02), degrees(-250))
+
+    def test_slow_or_inconsistent_yaw_uses_measured_heading_change(self):
+        degrees = math.radians
+        before = Pose(20, 30, 120, 28, degrees(2), yaw_rate=degrees(8))
+        after = replace(before, heading=degrees(2.08), yaw_rate=degrees(26))
+        self.assertAlmostEqual(after.heading_rate_since(before, 0.01), degrees(8))
+
+        before = replace(before, yaw_rate=degrees(-300))
+        after = replace(before, heading=degrees(2.6))
+        self.assertAlmostEqual(after.heading_rate_since(before, 0.02), degrees(30))
+        self.assertEqual(replace(after, heading=degrees(150)).heading_rate_since(before, 0.02), 0)
+
+    def test_older_sample_recovers_yaw_from_coalesced_packets_without_keeping_a_stale_turn(self):
+        start = Pose(20, 30, 120, 30, 0, yaw_rate=4)
+        latest = replace(start, heading=.08)
+        self.assertEqual(latest.heading_rate_since(latest, .0008), 0)
+        self.assertEqual(latest.heading_rate_since(latest, .0008, (start, .020)), 4)
+        self.assertEqual(latest.heading_rate_since(latest, .0008, (start, .180)), 0)
+        reversed_turn = replace(latest, yaw_rate=-3.8)
+        self.assertEqual(reversed_turn.heading_rate_since(reversed_turn, .0008, (start, .020)), 0)
+
+    def test_coasting_covers_a_high_rate_pause_without_leading_an_abrupt_turn(self):
+        view = DrivingViewport((440, 304), (0, 0), 2.5, 0)
+        previous = Pose(0, 0, 10, 25, 0, (25, 0))
+        current = replace(previous, x=0.15)
+        self.assertAlmostEqual(steady_motion_limit((0, previous, 0.1), (.006, current, 0.1), .006, view), .065)
+        self.assertLess(steady_motion_limit((0, previous, 2), (.006, current, -2), .006, view), 1 / 60)
+        moved = replace(current, x=20)
+        self.assertEqual(steady_motion_limit((0, previous, 0.1), (.006, moved, 0.1), .006, view), 0)
+
+    def test_recent_native_motion_updates_only_a_covered_driving_view(self):
+        original = Pose(0, 0, 10, 25, 0, (25, 0), 2)
+        view = DrivingViewport((440, 304), (0, 0), 2.5, 0)
+        region = Mock()
+        driver = AnimatedDrivingMap.__new__(AnimatedDrivingMap)
+        driver.set_motion(2, 0, .008, original, 2, None, (2, "vehicle", None))
+        frame = Frame(("italy",), region, view, 0, 56, None, (), driver.motion, driver.motion_revision)
+        latest = MotionSample(replace(original, x=.25, heading=.02), 2.01)
+        pair = MotionSample(original, 2), latest
+        refreshed = frame.with_recent_motion(pair, 2.02)
+        self.assertIs(refreshed.region, region)
+        self.assertAlmostEqual(refreshed.view.center[0], .5)
+        self.assertAlmostEqual(refreshed.view.rotation, .04)
+        self.assertEqual(refreshed.motion_context[0], latest.received_at)
+        self.assertIsNone(frame.with_recent_motion(pair, 2.10))
+        driver.set_motion(2, 0, .008, original, 2, 0, (2, "camera", 2))
+        self.assertIsNone(replace(frame, revision=driver.motion_revision).with_recent_motion(pair, 2.02))
+        jumped = replace(latest, pose=replace(latest.pose, x=100))
+        self.assertIsNone(frame.with_recent_motion((pair[0], jumped), 2.02))
+        region.covers_view.return_value = False
+        self.assertIsNone(frame.with_recent_motion(pair, 2.02))
+
+    def test_window_catchup_keeps_the_transform_for_the_same_telemetry_packet(self):
+        original = Pose(0, 0, 10, 25, 0, (25, 0), 2)
+        view = DrivingViewport((440, 304), (0, 0), 2.5, 0)
+        region = Mock()
+        driver = AnimatedDrivingMap.__new__(AnimatedDrivingMap)
+        driver.set_motion(2, 0, .008, original, 2, None, (2, "vehicle", None))
+        frame = Frame(("italy",), region, view, 0, 56, None, (), driver.motion, driver.motion_revision)
+        latest = MotionSample(replace(original, x=.25, heading=.02), 2.01)
+        direct = frame.with_recent_motion((MotionSample(original, 2), latest), 2.02)
+        window = replace(frame, revision=direct.revision, trail=((10., 12., True),))
+        merged = window.continue_same_packet(direct)
+        self.assertEqual(merged.trail, window.trail)
+        self.assertIs(merged.motion, direct.motion)
+        self.assertEqual(merged.view, direct.view)
+        next_map = replace(window, scope=("west_coast_usa",))
+        self.assertIs(next_map.continue_same_packet(direct), next_map)
 
     def test_camera_heading_uses_the_short_arc_and_clears_a_stale_rate(self):
         overlay = Overlay.__new__(Overlay)
@@ -1826,7 +1907,7 @@ class OverlayTests(unittest.TestCase):
             overlay.refresh_app_update(25)
             overlay.update_button.configure.assert_called_with(text="Updates")
 
-    def test_app_release_rejects_modified_packages_and_keeps_core_files_out(self):
+    def test_app_feed_rejects_modified_packages_and_keeps_core_files_out(self):
         base = AppBuild("a" * 64, 1)
         update = AppBuild(base.core, 2)
         buffer = BytesIO()
@@ -1834,17 +1915,17 @@ class OverlayTests(unittest.TestCase):
             archive.writestr(RELEASE_FILE, json.dumps(asdict(update)))
             archive.writestr("minimap_overlay.py", "pass\n")
         payload = buffer.getvalue()
-        name = f"Universal-Minimap-App-{base.core}-2.zip"
-        url = "https://github.com/m54soz/Universal-Minimap/releases/download/windows-2026-12-11-r4/" + name
+        url = UPDATE_ROOT + update.bundle_name
         digest = sha256(payload).hexdigest()
-        release = {"tag_name": "windows-2026-12-11-r4", "assets": [
-            {"name": name, "size": len(payload), "digest": "sha256:" + digest, "browser_download_url": url}]}
+        index = {"schema": 1, "app": {**asdict(update), "size": len(payload), "sha256": digest}}
         with TemporaryDirectory() as directory:
             pending = Path(directory) / "pending.zip"
-            with patch("app_updates.get_bytes", return_value=json.dumps(release).encode()):
+            with patch("app_updates.get_bytes", return_value=json.dumps(index).encode()) as fetch:
                 asset = find_update(base)
                 self.assertEqual(asset, UpdateAsset(update, url, len(payload), digest))
                 self.assertIsNone(find_update(update))
+                self.assertIsNone(find_update(AppBuild(update.core, 3)))
+                self.assertTrue(all(call.args == (UPDATE_INDEX, 4096) for call in fetch.call_args_list))
             with patch("app_updates.get_bytes", return_value=payload):
                 download_update(asset, base, pending)
                 self.assertEqual(read_bundle(pending), (update, {"minimap_overlay.py": b"pass\n"}))
@@ -1858,6 +1939,14 @@ class OverlayTests(unittest.TestCase):
             archive.writestr("live_reload.py", "pass\n")
         with self.assertRaisesRegex(ValueError, "unexpected file"):
             read_bundle(BytesIO(buffer.getvalue()))
+
+    def test_app_feed_uses_only_the_official_archive_path_and_requires_valid_metadata(self):
+        app = {"core": "a" * 64, "version": 25, "size": 120, "sha256": "b" * 64}
+        asset = parse_update_index({"schema": 1, "app": {**app, "url": "https://example.com/foreign.zip"}})
+        self.assertEqual(asset.url, UPDATE_ROOT + asset.build.bundle_name)
+        for changed in ({"size": True}, {"size": 200000000}, {"version": 0}, {"sha256": "invalid"}):
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                parse_update_index({"schema": 1, "app": {**app, **changed}})
 
     def test_launcher_metadata_finds_custom_install_and_active_user_folder(self):
         with TemporaryDirectory() as directory:
@@ -2364,6 +2453,69 @@ class OverlayTests(unittest.TestCase):
             rebound = MotionReceiver(address[1])
             self.addCleanup(rebound.close)
             self.assertIsNone(receiver.latest())
+
+    def test_motion_packet_keeps_its_pose_when_angular_velocity_is_invalid(self):
+        floats = [0.0] * 21
+        floats[0] = 24
+        floats[11] = 1.0
+        floats[17] = 4.0
+        upright = decode_motion(MOTION_PACKET.pack(b"BNG1", *floats))
+        self.assertEqual(upright.yaw_rate, 4.0)
+
+        for up, rate in ((0.35, -4.0), (1.0, math.nan), (1.0, 15.0)):
+            with self.subTest(up=up, rate=rate):
+                floats[11], floats[17] = up, rate
+                self.assertEqual(decode_motion(MOTION_PACKET.pack(b"BNG1", *floats)), replace(upright, yaw_rate=None))
+
+    def test_native_recent_motion_does_not_consume_window_telemetry(self):
+        receiver = MotionReceiver(0)
+        self.addCleanup(receiver.close)
+        if not receiver.supports_recent_motion:
+            self.skipTest("The runtime lacks the native motion snapshot API")
+        address = receiver.socket.getsockname()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            for x in (1, 2):
+                sender.sendto(MOTION_PACKET.pack(b"BNG1", x, *([0.0] * 20)), address)
+        deadline = monotonic() + .5
+        pair = receiver.recent_after(0)
+        while pair is None and monotonic() < deadline:
+            sleep(.002)
+            pair = receiver.recent_after(0)
+        self.assertIsNotNone(pair)
+        self.assertEqual([row.pose.x for row in pair], [1, 2])
+        self.assertLessEqual(pair[0].received_at, pair[1].received_at)
+        self.assertEqual(receiver.latest(), pair[1])
+        self.assertEqual(receiver.recent_after(0), pair)
+        self.assertIsNone(receiver.recent_after(pair[1].received_at))
+
+    def test_native_recent_motion_includes_a_reference_before_a_packet_burst(self):
+        receiver = MotionReceiver(0)
+        self.addCleanup(receiver.close)
+        if not getattr(receiver._native_library, "minimap_motion_recent_with_history", None):
+            self.skipTest("The runtime lacks native heading history")
+        address = receiver.socket.getsockname()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.sendto(MOTION_PACKET.pack(b"BNG1", 1, *([0.0] * 20)), address)
+            start = None
+            deadline = monotonic() + .5
+            while start is None and monotonic() < deadline:
+                start = receiver.latest()
+                if start is None:
+                    sleep(.001)
+            self.assertIsNotNone(start)
+            sleep(.018)
+            for x in (2, 3):
+                sender.sendto(MOTION_PACKET.pack(b"BNG1", x, *([0.0] * 20)), address)
+        samples = None
+        deadline = monotonic() + .5
+        while monotonic() < deadline:
+            samples = receiver.recent_after(start.received_at)
+            if samples is not None and samples[1].pose.x == 3:
+                break
+            sleep(.001)
+        self.assertEqual([sample.pose.x for sample in samples], [2, 3, 1])
+        self.assertEqual(receiver.latest(), samples[1])
+
 
     def test_joining_an_unknown_server_map_finds_renamed_zip_and_switches(self):
         with TemporaryDirectory() as directory:
@@ -4257,6 +4409,7 @@ class OverlayTests(unittest.TestCase):
         overlay.pose = Pose(100, 100, 4, 12, 0)
         overlay.last_pose = 20
         overlay.pose_received_at = None
+        overlay.pose_heading_history = deque(maxlen=12)
         overlay.trail = deque([(100, 100, False)])
         overlay.map_preview = SimpleNamespace(center=(175, 160), editor=SimpleNamespace(off_map=False))
         overlay.catalog = None
