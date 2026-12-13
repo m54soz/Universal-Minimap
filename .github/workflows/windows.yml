@@ -63,6 +63,12 @@ jobs:
           ref: main
           path: source
           persist-credentials: false
+      - name: Check that the app feed uses the current workflow
+        run: |
+          if ! cmp -s .github/workflows/windows.yml source/.github/workflows/windows.yml; then
+            echo '::error::Update windows.yml on main and windows-app-updates together before publishing an app update.'
+            exit 1
+          fi
       - run: python3 source/tools/verify_windows_publication.py --updates updates
 
   setup:
