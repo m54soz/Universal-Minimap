@@ -9,6 +9,14 @@ python tools/build_windows_setup.py --runtime-zip dist\windows-runtime.zip
 python -m unittest discover -s overlay -p "test_overlay.py"
 ```
 
-The default build creates an offline installer. Omit the native build command and `--native-dir` to build a compatibility installer with the software renderer. For a small download installer, also pass `--payload-url` with the public HTTPS release URL and `--payload-output` with a local ZIP path. Publish that exact ZIP at the URL so setup can verify its checksum before installing.
+The default build embeds the app and runtime for offline testing. Omit the native build command and `--native-dir` if you need a software-renderer test build.
 
-For a public Windows release, also pass `--release` with a number higher than the previous release and `--app-output-dir dist`. Attach both `Universal-Minimap-Setup.exe` and the generated `Universal-Minimap-App-*.zip` to the same GitHub `windows-YYYY-MM-DD` release (or a `-rN` revision tag). The app checks GitHub's SHA-256 digest before applying the ZIP. Use a new runtime folder version when bundled runtime files change so Setup installs the new runtime alongside the previous copy.
+## Publish a Setup update
+
+Create a numbered GitHub Release only when a core Setup file changes or Setup adds or removes a required file. Use the tag format `windows-YYYY-MM-DD-rN`. Increase the numeric build passed to `--release` and include it in the release notes. Use a new runtime folder version when runtime files change so Setup can install it alongside the previous runtime.
+
+Use the download installer for distribution. Pass `--payload-url` with the public HTTPS URL of the payload and `--payload-output` with a local ZIP path. Publish the ZIP at that exact URL. Setup verifies its SHA-256 before installing the app and runtime. Setup should contain the bootstrap and its required resources. The app fetches or generates additional data locally.
+
+Use `--app-output-dir dist` to generate the versioned app archive. The installed updater currently discovers it in the latest GitHub Setup release and checks GitHub's SHA-256 digest before applying it. A separate update feed for ordinary app changes is tracked in [issue #1](https://github.com/m54soz/Universal-Minimap/issues/1). Until the installed updater can use that feed, keep app-only changes out of new Setup releases.
+
+Review the repository guides and update relevant issues when working on GitHub. Keep issues about confirmed failures and planned changes current, and close them when the fix is verified.
