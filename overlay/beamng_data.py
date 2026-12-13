@@ -1,7 +1,9 @@
 """Read local BeamNG telemetry and level assets for the standalone overlay."""
 
 from dataclasses import dataclass
+import ctypes as ct
 from errno import EADDRINUSE
+from functools import lru_cache
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 import json
@@ -9,6 +11,9 @@ import math
 import re
 import socket
 import struct
+import sys
+from threading import Event, Lock, Thread
+from time import perf_counter
 from zipfile import BadZipFile, ZipFile
 
 from map_cache import cache_key, map_fingerprint, portable_path, read_cache, read_portable, write_cache, write_portable
@@ -34,6 +39,13 @@ MP_EVENT = re.compile(r"^\s*[\d.]+\|[A-Z](?:" + "|".join(map(re.escape, (MP_JOIN
                       re.MULTILINE)
 MP_NICKNAME = re.compile(r"^\s*[\d.]+\|[A-Z]\|GELua\.MPConfig\.setNickname\|\s*Nickname Set To: ([^\r\n]{1,320})\r?$",
                          re.MULTILINE)
+MP_MAP_MARKERS = tuple(marker.encode("ascii") for marker in (MP_JOIN, MP_MAP, MP_LEAVE))
+MP_STATE_MARKERS = (*MP_MAP_MARKERS, b"|GELua.MPConfig.setNickname|")
+LEVEL_LOG_MARKERS = (b"Level loaded", b"Level loading", b"|GELua.clientEndMission|", b"|engine::MainLoop::shutdown|",
+                     b"TransitionManager| Transition started: ", b"TransitionManager| Transition completed: ",
+                     b"TransitionManager| Transition cancelled: ", b" -> mountReady for route:")
+RELEVANT_LOG_LINE = re.compile(b"|".join(re.escape(marker) for marker in
+                                         (*MP_STATE_MARKERS, *LEVEL_LOG_MARKERS, b"|GELua.mcp_server.")))
 LOG_CHUNK = 512 * 1024
 DEFAULT_MOTION_PORT = 4444
 
@@ -83,6 +95,20 @@ class Pose:
     z: float
     speed: float
     heading: float
+    velocity: tuple[float, float] = (0.0, 0.0)
+
+    def for_display(self, age: float, heading_rate: float = 0.0, sample_interval: float = 0.0) -> "Pose":
+        # Fill short gaps between MotionSim samples. Route recording and
+        # respawn checks still use the original position from the game.
+        limit = min(0.075, max(0.032, 1.25 * sample_interval))
+        dt = min(limit, max(0.0, age))
+        vx, vy = self.velocity
+        if self.speed < 0.25 or max(abs(vx), abs(vy)) > 5000:
+            vx = vy = 0.0
+        if not dt or not (vx or vy or heading_rate):
+            return self
+        return Pose(self.x + vx * dt, self.y + vy * dt, self.z, self.speed,
+                    math.remainder(self.heading + heading_rate * dt, math.tau), self.velocity)
 
 
 def decode_motion(packet: bytes) -> Pose | None:
@@ -97,21 +123,50 @@ def decode_motion(packet: bytes) -> Pose | None:
     # The vehicle's model points along local -Y at zero yaw. Map bearings
     # start at +Y (north); vehicle bearing therefore has a half-turn offset.
     heading = math.remainder(yaw + math.pi, math.tau)
-    return Pose(x, y, z, math.hypot(vx, vy, vz), heading)
+    return Pose(x, y, z, math.hypot(vx, vy, vz), heading, (vx, vy))
 
 
 class MotionPortError(OSError):
     pass
 
 
+@dataclass(frozen=True)
+class MotionSample:
+    pose: Pose
+    received_at: float
+
+
+class NativeMotionSample(ct.Structure):
+    _fields_ = (("received_at", ct.c_double), ("packet", ct.c_ubyte * MOTION_PACKET.size))
+
+
+@lru_cache(maxsize=1)
+def motion_reader_library():
+    if sys.platform == "win32":
+        try:
+            dll = ct.CDLL(str(Path(sys.executable).with_name("MinimapMotionReceiver.dll")))
+            dll.minimap_motion_start.argtypes = (ct.c_size_t,)
+            dll.minimap_motion_start.restype = ct.c_void_p
+            dll.minimap_motion_take.argtypes = (ct.c_void_p, ct.POINTER(NativeMotionSample))
+            dll.minimap_motion_take.restype = ct.c_int
+            dll.minimap_motion_stop.argtypes = (ct.c_void_p,)
+            dll.minimap_motion_stop.restype = None
+            return dll
+        except (AttributeError, OSError):
+            pass
+    return None
+
+
 class MotionReceiver:
+    """Keep the newest valid packet and its receipt time between window ticks."""
+
     def __init__(self, port: int):
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             self.socket.bind(("127.0.0.1", port))
-            self.socket.setblocking(False)
+            self.socket.settimeout(0.2)
         except OSError as exc:
             self.socket.close()
             if exc.errno == EADDRINUSE or getattr(exc, "winerror", None) in (10013, 10048):
@@ -123,24 +178,58 @@ class MotionReceiver:
                     f'Example: "Start Universal Minimap.cmd" --udp-port {alternate}'
                 ) from exc
             raise
+        self._stop = Event()
+        self._lock = Lock()
+        self._pending: MotionSample | None = None
+        self._native_library = motion_reader_library()
+        self._native = self._native_library.minimap_motion_start(self.socket.fileno()) if self._native_library else None
+        if self._native:
+            return
+        self._reader = Thread(target=self._receive, name="MotionSim receiver", daemon=True)
+        try:
+            self._reader.start()
+        except RuntimeError:
+            self.socket.close()
+            raise
 
-    def latest(self) -> Pose | None:
-        packets = []
-        for _ in range(128):
+    def _receive(self):
+        while not self._stop.is_set():
             try:
                 packet = self.socket.recv(1024)
-            except BlockingIOError:
+            except TimeoutError:
+                continue
+            except OSError as exc:
+                if getattr(exc, "winerror", None) == 10040:
+                    continue
                 break
-            if len(packet) == MOTION_PACKET.size and packet.startswith(b"BNG1"):
-                packets.append(packet)
-        for packet in reversed(packets):
+            received_at = perf_counter()
             pose = decode_motion(packet)
             if pose is not None:
-                return pose
-        return None
+                with self._lock:
+                    if not self._stop.is_set():
+                        self._pending = MotionSample(pose, received_at)
+
+    def latest(self) -> MotionSample | None:
+        with self._lock:
+            if self._stop.is_set():
+                return None
+            if not self._native:
+                sample, self._pending = self._pending, None
+                return sample
+            item = NativeMotionSample()
+            if not self._native_library.minimap_motion_take(self._native, ct.byref(item)):
+                return None
+        pose = decode_motion(bytes(item.packet))
+        return MotionSample(pose, item.received_at) if pose is not None else None
 
     def close(self):
-        self.socket.close()
+        self._stop.set()
+        with self._lock:
+            if self._native:
+                self._native_library.minimap_motion_stop(self._native)
+                self._native = None
+            self.socket.close()
+            self._pending = None
 
 
 def camera_heading(rotation: dict) -> float | None:
@@ -380,6 +469,7 @@ class LevelLog:
         self.identity = None
         self.partial = b""
         self.level = ""
+        self.loading_level = ""
         self.known = False
         self.camera_port = None
         self.beammp = False
@@ -403,12 +493,14 @@ class LevelLog:
         if event.re is LEVEL_EVENT:
             state, level = event.groups()
             self.known = True
-            self.level = level if state == "loaded" and safe_level(level) else ""
+            level = level if safe_level(level) else ""
+            self.level = level if state == "loaded" else ""
+            self.loading_level = level if state == "loading" else ""
             if state == "loading":
                 self.ui_route, self.ui_transition = "", None
         elif event.re is LEVEL_END:
             self.known = True
-            self.level = ""
+            self.level = self.loading_level = ""
             self.ui_route, self.ui_transition = "", None
         elif event["started"]:
             self.ui_transition = event["started"], event["target"], self.ui_route
@@ -436,7 +528,7 @@ class LevelLog:
                             log.readline(4096)
                             self.offset = log.tell()
                     self.partial = b""
-                    self.level = ""
+                    self.level = self.loading_level = ""
                     self.known = False
                     self.camera_port = None
                     self.ui_route, self.ui_transition = "", None
@@ -449,7 +541,7 @@ class LevelLog:
                 self.offset = log.tell()
         except OSError:
             self.identity = None
-            self.level = ""
+            self.level = self.loading_level = ""
             self.known = False
             self.camera_port = None
             self.beammp = False
@@ -460,6 +552,8 @@ class LevelLog:
         lines = data.split(b"\n")
         self.partial = lines.pop()[-4096:]
         for line in lines:
+            if RELEVANT_LOG_LINE.search(line) is None:
+                continue
             text = line.decode("utf-8", errors="replace")
             event = MP_EVENT.match(text)
             if event:
@@ -468,6 +562,7 @@ class LevelLog:
                     self.beammp_name = ""
                     self.beammp_endpoint = text[event.end():].strip() if self.beammp else ""
                     self.beammp_map = ""
+                    self.loading_level = ""
                 elif event[0].endswith(MP_MAP):
                     self.beammp_map = beammp_map_id(text[event.end():])
             elif self.beammp and (nickname := MP_NICKNAME.match(text)):
@@ -485,20 +580,23 @@ class LevelLog:
         return self.level
 
 
-def previous_log_chunks(log, end):
-    remainder = ""
+def previous_log_chunks(log, end, markers):
+    remainder = b""
     while end > 0:
         start = max(0, end - LOG_CHUNK)
         log.seek(start)
-        text = log.read(end - start).decode("utf-8", errors="replace") + remainder
-        first_break = (text.find("\n") + 1 or len(text)) if start else 0
-        yield text, first_break
-        remainder = text[:min(first_break, 4096)]
+        chunk = log.read(end - start) + remainder
+        first_break = (chunk.find(b"\n") + 1 or len(chunk)) if start else 0
+        # Join a split event line as bytes so a split UTF-8 character can be decoded intact.
+        remainder = chunk[:min(first_break, 4096)]
+        if any(marker in chunk for marker in markers):
+            text = chunk.decode("utf-8", errors="replace")
+            yield text, (text.find("\n") + 1 or len(text)) if start else 0
         end = start
 
 
 def previous_level_ui_events(log, end):
-    for text, start in previous_log_chunks(log, end):
+    for text, start in previous_log_chunks(log, end, LEVEL_LOG_MARKERS):
         events = [*LEVEL_EVENT.finditer(text, start), *LEVEL_END.finditer(text, start), *UI_ROUTE.finditer(text, start)]
         for event in sorted(events, key=lambda match: match.start(), reverse=True):
             yield event
@@ -509,7 +607,7 @@ def previous_level_ui_events(log, end):
 def previous_multiplayer_state(log, end):
     active = None
     nickname = ""
-    for text, start in previous_log_chunks(log, end):
+    for text, start in previous_log_chunks(log, end, MP_STATE_MARKERS):
         events = [*MP_EVENT.finditer(text, start), *MP_NICKNAME.finditer(text, start)]
         for event in sorted(events, key=lambda match: match.start(), reverse=True):
             if event.re is MP_NICKNAME:
@@ -532,11 +630,11 @@ def beammp_map_id(value):
 
 def previous_multiplayer_map(log, end):
     level = ""
-    for text, start in previous_log_chunks(log, end):
+    for text, start in previous_log_chunks(log, end, MP_MAP_MARKERS):
         for event in reversed(list(MP_EVENT.finditer(text, start))):
-            value = text[event.end():].splitlines()[0] if text[event.end():] else ""
             if event[0].endswith(MP_LEAVE):
                 return "", ""
+            value = text[event.end():].splitlines()[0] if text[event.end():] else ""
             if event[0].endswith(MP_JOIN):
                 return value.strip(), level
             if not level:
@@ -717,13 +815,14 @@ class LevelData:
     terrain: list
     runtime_roads: bool = False
     cache_entry: tuple[Path, str] | None = None
+    raster_digest: bytes | None = None
 
-    def save_cache(self):
+    def save_cache(self, *, identify_raster=False):
         if not self.cache_entry or not (self.roads or self.terrain):
             return
         data = {key: getattr(self, key) for key in ("name", "roads", "points", "terrain", "runtime_roads")}
         try:
-            write_cache(*self.cache_entry, data)
+            self.raster_digest = write_cache(*self.cache_entry, data, identify_raster=identify_raster)
         except (OSError, ValueError):
             pass  # A cache write must never prevent using the map.
 
@@ -761,7 +860,7 @@ def read_terrain(archive: Archive, item: dict, water: float | None):
 
 def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None = None,
                shared_folder: Path | None = None, relay_inbox: Path | None = None,
-               *, road_inventory=False, authored_only=False) -> LevelData:
+               *, road_inventory=False, authored_only=False, identify_raster=False) -> LevelData:
     title = level.replace("_", " ").replace("-", " ").strip().title() or "Universal Minimap"
     output = LevelData(title, [], [], [])
     archive = level_archive(game, profile, level)
@@ -775,7 +874,7 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
             except OSError:
                 pass
             if output.cache_entry:
-                cached = read_cache(*output.cache_entry)
+                cached = read_cache(*output.cache_entry, identify_raster=identify_raster)
                 if cached and authored_only and cached["runtime_roads"]:
                     # Build the authored copy separately from the richer live-only cache.
                     cached = output.cache_entry = None
@@ -788,7 +887,7 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
                 if is_map_title_key(match.name):
                     match.name = title
                 if not road_inventory:
-                    match.save_cache()
+                    match.save_cache(identify_raster=identify_raster)
                 return match
             except (OSError, BadZipFile, ValueError, KeyError):
                 pass
@@ -802,7 +901,7 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
                     if is_map_title_key(match.name):
                         match.name = title
                     if not road_inventory:
-                        match.save_cache()
+                        match.save_cache(identify_raster=identify_raster)
                     return match
             except (OSError, BadZipFile, ValueError, KeyError):
                 pass  # Missing or invalid shared files must not prevent loading the installed map.
@@ -859,7 +958,7 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
             sample = read_terrain(archive, item, waters[0] if len(waters) == 1 else None)
             if sample:
                 output.terrain.append(sample)
-        output.save_cache()
+        output.save_cache(identify_raster=identify_raster)
         if shared_path is not None and not shared_path.is_file() and (output.roads or output.terrain):
             try:
                 if map_fingerprint(archive, level) == fingerprint:

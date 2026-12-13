@@ -14,9 +14,9 @@ from app_updates import RELEASE_FILE
 INSTALL_FILES = (
     "Install Universal Minimap.cmd", "Start Universal Minimap.cmd", "Try Offline Demo.cmd", "READ ME.txt",
     "README.md", "Universal Minimap.ico", "install_overlay.py",
-    "minimap_overlay.py", "app_updates.py", "beamng_data.py", "beammp_servers.py", "drift.py", "drift_arrows.py", "drift_editor.py", "live_reload.py",
-    "map_cache.py", "map_library.py", "map_preview.py", "relay_browser.py", "relay_catalog.py", "relay_link.py", "relay_maps.py", "relay_routes.py", "relay_sync.py",
-    "relay_upload.py", "render.py", "road_arrow_renderer.py", "tooltips.py", "ui_theme.py", "windows.py",
+    "minimap_overlay.py", "animated_hud.py", "app_updates.py", "beamng_data.py", "beammp_servers.py", "drift.py", "drift_arrows.py", "drift_editor.py", "live_reload.py",
+    "map_cache.py", "map_library.py", "map_preview.py", "native_raster.py", "present_lane.py", "preview_composition.py", "relay_browser.py", "relay_catalog.py", "relay_link.py", "relay_maps.py", "relay_routes.py", "relay_sync.py",
+    "relay_upload.py", "region_motion_bounds.py", "render.py", "road_arrow_renderer.py", "route_worker.py", "tooltips.py", "ui_theme.py", "windows.py",
 )
 SYNC_FOLDER = "relay sync"
 

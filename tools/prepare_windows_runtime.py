@@ -13,7 +13,17 @@ def main():
                         help="Complete CPython folder with Tcl/Tk and Pillow installed")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--revision", default=date.today().strftime("%Y%m%d"))
+    parser.add_argument("--native-dir", type=Path,
+                        help="Folder with the four DLLs built by build_windows_native.cmd")
     args = parser.parse_args()
+    native_libraries = ()
+    if args.native_dir is not None:
+        native_libraries = tuple(args.native_dir / name for name in (
+            "UniversalMinimapRaster.dll", "UniversalMinimapGpuRoute.dll",
+            "MinimapMotionReceiver.dll", "UniversalMinimapPreview.dll",
+        ))
+        if not all(path.is_file() for path in native_libraries):
+            parser.error("--native-dir must contain all four minimap DLLs.")
     if not re.fullmatch(r"[0-9]{8}", args.revision):
         parser.error("--revision must have the form YYYYMMDD.")
     python = args.python_home.resolve()
@@ -33,6 +43,8 @@ def main():
     output.parent.mkdir(parents=True, exist_ok=True)
     prefix = f"runtimes/win-x64-{args.revision}/"
     with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=9) as archive:
+        for path in native_libraries:
+            archive.write(path, prefix + path.name)
         for path in sorted(top):
             archive.write(path, prefix + path.name)
         for path in sorted(library.iterdir()):

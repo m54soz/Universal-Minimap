@@ -1,12 +1,21 @@
 """A disk cache tied to the source level files, with atomic replacement."""
 
+from collections import OrderedDict
+import ctypes
+from functools import lru_cache
 import gzip
 import hashlib
+from io import BytesIO
+from itertools import chain
 import json
 import os
 from pathlib import Path
+from re import fullmatch
+from struct import pack
+import sys
 from tempfile import NamedTemporaryFile
 import zlib
+from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 
 FORMAT = 2
@@ -14,6 +23,19 @@ MAX_BYTES = 96 * 1024 * 1024
 PORTABLE_FORMAT = "beamng-minimap-cache"
 PORTABLE_VERSION = 1
 PORTABLE_LIMIT = 16 * 1024 * 1024
+RASTER_FILE_LIMIT = 12 * 1024 * 1024
+RASTER_STORAGE_LIMIT = 48 * 1024 * 1024
+DRIVING_TILE_FILE_LIMIT = 1024 * 1024
+DRIVING_TILE_STORAGE_LIMIT = 64 * 1024 * 1024
+DRIVING_TILE_PACK_LIMIT = 6 * 1024 * 1024
+DRIVING_TILE_PACK_MEMBERS = 512
+# Change the identifier when the whole-map renderer changes its pixels or projection.
+RASTER_MAGIC = b"UMMATLS1"
+RASTER_XPRESS_MAGIC = b"UMMXPRS1"
+# Match only tiles made with the same sampling, colors, and projection.
+DRIVING_TILE_VERSION = b"UMMTILE1"
+SHARED_DENSITY_TILE_VERSION = b"UMMTILE2"
+DRIVING_TILE_XPRESS = b"UMMTILX1"
 
 
 def map_fingerprint(archive, level):
@@ -152,7 +174,7 @@ def cache_key(folder, level, archive):
     return folder / (token + ".json.gz"), signature
 
 
-def read_cache(path, signature):
+def read_cache(path, signature, *, identify_raster=False):
     try:
         raw = bytearray()
         with gzip.open(path, "rb") as source:
@@ -174,13 +196,16 @@ def read_cache(path, signature):
         keys = ("name", "roads", "points", "terrain", "runtime_roads")
         if (all(isinstance(data.get(key), list) for key in ("roads", "points", "terrain"))
                 and (data["roads"] or data["terrain"]) and isinstance(data.get("runtime_roads"), bool)):
-            return {key: data[key] for key in keys}
+            result = {key: data[key] for key in keys}
+            if identify_raster:
+                result["raster_digest"] = hashlib.sha256(raw).digest()
+            return result
     except (OSError, ValueError, EOFError, zlib.error):
         pass
     return None
 
 
-def write_cache(path, signature, data):
+def write_cache(path, signature, data, *, identify_raster=False):
     raw = json.dumps({"signature": signature, "data": data}, allow_nan=False, separators=(",", ":")).encode("utf-8")
     if len(raw) > MAX_BYTES:
         return
@@ -195,3 +220,261 @@ def write_cache(path, signature, data):
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
+    return hashlib.sha256(raw).digest() if identify_raster else None
+
+
+def raster_cache_path(geometry_path):
+    return geometry_path.parent / "rendered" / (geometry_path.name.removesuffix(".json.gz") + ".atlas")
+
+
+@lru_cache(maxsize=2)
+def xpress_api(operation):
+    if sys.platform != "win32":
+        return None
+    try:
+        cabinet = ctypes.WinDLL("cabinet.dll", winmode=0x800)  # LOAD_LIBRARY_SEARCH_SYSTEM32
+        create = getattr(cabinet, f"Create{operation}or")
+        call = getattr(cabinet, operation)
+        close = getattr(cabinet, f"Close{operation}or")
+    except (AttributeError, OSError):
+        return None
+    pointer = ctypes.c_void_p
+    count = ctypes.c_size_t
+    create.argtypes = ctypes.c_uint32, pointer, ctypes.POINTER(pointer)
+    call.argtypes = pointer, pointer, count, pointer, count, ctypes.POINTER(count)
+    close.argtypes = (pointer,)
+    create.restype = call.restype = close.restype = ctypes.c_int
+    return create, call, close
+
+
+def xpress_buffer(operation, data, capacity):
+    api = xpress_api(operation)
+    if api is None:
+        return None
+    create, call, close = api
+    handle = ctypes.c_void_p()
+    if not create(4, None, ctypes.byref(handle)):  # COMPRESS_ALGORITHM_XPRESS_HUFF
+        return None
+    try:
+        output = ctypes.create_string_buffer(capacity)
+        count = ctypes.c_size_t()
+        if call(handle, data, len(data), output, capacity, ctypes.byref(count)):
+            return output[:count.value]
+    finally:
+        close(handle)
+    return None
+
+
+def checked_xpress_pixels(encoded, checksum, expected):
+    if zlib.crc32(encoded).to_bytes(4, "little") != checksum:
+        return None
+    pixels = xpress_buffer("Decompress", encoded, expected)
+    return pixels if pixels is not None and len(pixels) == expected else None
+
+
+def read_raster(path, digest, size):
+    try:
+        with path.open("rb") as stream:
+            magic = stream.read(len(RASTER_MAGIC))
+            if magic not in (RASTER_MAGIC, RASTER_XPRESS_MAGIC) or stream.read(len(digest)) != digest:
+                return None
+            checksum = stream.read(4) if magic == RASTER_XPRESS_MAGIC else None
+            encoded = stream.read(RASTER_FILE_LIMIT + 1)
+        if len(encoded) <= RASTER_FILE_LIMIT:
+            expected = size[0] * size[1] * 4
+            if checksum is not None:
+                return checked_xpress_pixels(encoded, checksum, expected)
+            codec = zlib.decompressobj()
+            pixels = codec.decompress(encoded, expected + 1)
+            if len(pixels) == expected and codec.eof and not codec.unused_data:
+                return pixels
+    except (OSError, ValueError, zlib.error, MemoryError):
+        pass
+    return None
+
+
+def write_raster(path, digest, pixels):
+    try:
+        encoded = xpress_buffer("Compress", pixels, RASTER_FILE_LIMIT)
+    except MemoryError:
+        encoded = None
+    if encoded is None:
+        encoded = zlib.compress(pixels, level=1)
+        if len(encoded) > RASTER_FILE_LIMIT:
+            return
+        contents = RASTER_MAGIC + digest + encoded
+    else:
+        contents = RASTER_XPRESS_MAGIC + digest + zlib.crc32(encoded).to_bytes(4, "little") + encoded
+    write_bytes(path, contents)
+    prune_rendered_files(path.parent.glob("*.atlas"), RASTER_STORAGE_LIMIT, keep=path)
+
+
+def driving_tile_path(geometry_path, digest, density, scale, spacing, column, row, *, widths=None, samples=2):
+    if widths is None:
+        version = DRIVING_TILE_VERSION
+        grid = (float(density).hex(), float(scale).hex(), float(spacing).hex(), column, row)
+    else:
+        version = SHARED_DENSITY_TILE_VERSION
+        grid = (float(density).hex(), float(spacing).hex(), *widths, column, row)
+    if samples != 2:
+        version += f"-native-samples-{samples}".encode("ascii")
+    token = hashlib.sha256(version + digest + repr(grid).encode("ascii")).hexdigest()
+    return geometry_path.parent / "rendered-tiles" / f"{token}.png"
+
+
+def driving_tile_pack_path(geometry_path):
+    return geometry_path.parent / "rendered-tiles" / (geometry_path.name.removesuffix(".json.gz") + ".tilepack")
+
+
+def read_driving_tile_pack(geometry_path):
+    try:
+        with driving_tile_pack_path(geometry_path).open("rb") as stream:
+            raw = stream.read(DRIVING_TILE_PACK_LIMIT + 1)
+        if len(raw) <= DRIVING_TILE_PACK_LIMIT:
+            archive = ZipFile(BytesIO(raw))
+            entries = archive.infolist()
+            if len(entries) <= DRIVING_TILE_PACK_MEMBERS and all(
+                    entry.compress_type == ZIP_STORED and 0 < entry.file_size <= DRIVING_TILE_FILE_LIMIT
+                    and fullmatch(r"[a-f0-9]{64}\.tile", entry.filename) for entry in entries):
+                return archive
+            archive.close()
+    except (OSError, ValueError, MemoryError, BadZipFile):
+        pass
+    return None
+
+
+def read_driving_tile(path, size, *, archive=None):
+    from PIL import Image
+
+    if xpress_api("Decompress") is not None:
+        header = DRIVING_TILE_XPRESS + pack("<II", *size)
+        expected = size[0] * size[1] * 3
+        if archive is not None:
+            try:
+                raw = archive.read(path.with_suffix(".tile").name)
+                if raw.startswith(header):
+                    pixels = checked_xpress_pixels(raw[len(header) + 4:], raw[len(header):len(header) + 4], expected)
+                    if pixels is not None:
+                        return Image.frombytes("RGB", size, pixels)
+            except (KeyError, OSError, ValueError, MemoryError, BadZipFile, RuntimeError):
+                pass
+        try:
+            with path.with_suffix(".tile").open("rb") as stream:
+                if stream.read(len(header)) == header:
+                    checksum = stream.read(4)
+                    encoded = stream.read(DRIVING_TILE_FILE_LIMIT + 1)
+                    if len(encoded) <= DRIVING_TILE_FILE_LIMIT:
+                        pixels = checked_xpress_pixels(encoded, checksum, expected)
+                        if pixels is not None:
+                            return Image.frombytes("RGB", size, pixels)
+        except (OSError, ValueError, MemoryError):
+            pass  # An older PNG may still be available for this tile.
+    try:
+        with path.open("rb") as stream:
+            data = stream.read(DRIVING_TILE_FILE_LIMIT + 1)
+        if len(data) <= DRIVING_TILE_FILE_LIMIT:
+            with Image.open(BytesIO(data), formats=("PNG",)) as tile:
+                if tile.size == size and tile.mode == "RGB":
+                    tile.load()
+                    return tile
+    except (OSError, ValueError, MemoryError, Image.DecompressionBombError):
+        pass
+    return None
+
+
+def xpress_driving_tile_bytes(size, encoded):
+    checksum = zlib.crc32(encoded).to_bytes(4, "little")
+    header = DRIVING_TILE_XPRESS + pack("<II", *size)
+    return header + checksum + encoded
+
+
+def write_driving_tile_pack(geometry_path, tiles):
+    path = driving_tile_pack_path(geometry_path)
+    try:
+        entries = OrderedDict()
+        existing = read_driving_tile_pack(geometry_path)
+        if existing is not None:
+            with existing:
+                for name in existing.namelist():
+                    try:
+                        entries[name] = existing.read(name)
+                    except (BadZipFile, RuntimeError):
+                        continue
+        paths = {}
+        for tile_path, size, encoded in tiles:
+            name = tile_path.with_suffix(".tile").name
+            entries[name] = xpress_driving_tile_bytes(size, encoded)
+            entries.move_to_end(name)
+            paths[name] = tile_path
+        # Reserve space for the ZIP index and the short hashed entry names.
+        used = sum(len(data) + 256 for data in entries.values())
+        while used + 64 > DRIVING_TILE_PACK_LIMIT or len(entries) > DRIVING_TILE_PACK_MEMBERS:
+            _, data = entries.popitem(last=False)
+            used -= len(data) + 256
+        output = BytesIO()
+        with ZipFile(output, "w", compression=ZIP_STORED) as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        write_bytes(path, output.getvalue())
+        prune_driving_tiles(path.parent)
+        return {source for name, source in paths.items() if name in entries}
+    except (OSError, ValueError, MemoryError, BadZipFile):
+        return set()
+
+
+def compress_driving_tile(tile):
+    if tile.mode == "RGB" and xpress_api("Compress") is not None:
+        try:
+            return xpress_buffer("Compress", tile.tobytes(), DRIVING_TILE_FILE_LIMIT)
+        except (OSError, ValueError, MemoryError):
+            pass
+    return None
+
+
+def write_driving_tiles(tiles, *, prepared=None):
+    folder = None
+    written = set()
+    for path, tile in tiles:
+        try:
+            encoded = compress_driving_tile(tile) if prepared is None else prepared[path]
+            if encoded is not None:
+                write_bytes(path.with_suffix(".tile"), xpress_driving_tile_bytes(tile.size, encoded))
+            else:
+                png = BytesIO()
+                tile.save(png, format="PNG", compress_level=1)
+                if png.tell() > DRIVING_TILE_FILE_LIMIT:
+                    continue
+                write_bytes(path, png.getvalue())
+            folder = path.parent
+            written.add(path)
+        except (OSError, ValueError, MemoryError):
+            continue
+    if folder is not None:
+        prune_driving_tiles(folder)
+    return written
+
+
+def prune_driving_tiles(folder):
+    paths = chain(folder.glob("*.png"), folder.glob("*.tile"), folder.glob("*.tilepack"))
+    prune_rendered_files(paths, DRIVING_TILE_STORAGE_LIMIT)
+
+
+def prune_rendered_files(paths, storage_limit, *, keep=None):
+    files = []
+    total = 0
+    for item in paths:
+        try:
+            info = item.stat()
+        except OSError:
+            continue
+        total += info.st_size
+        if item != keep:
+            files.append((info.st_mtime_ns, item, info.st_size))
+    for _, item, size in sorted(files):
+        if total <= storage_limit:
+            break
+        try:
+            item.unlink(missing_ok=True)
+        except OSError:
+            continue
+        total -= size

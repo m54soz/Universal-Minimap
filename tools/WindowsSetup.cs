@@ -9,6 +9,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Windows.Forms;
 
 internal static class WindowsSetup
@@ -146,7 +147,7 @@ internal static class WindowsSetup
                 Directory.CreateDirectory(runtimeRoot);
                 string target = existing == null ? runtimeName : runtimeName + "-" + (revision + 1).ToString("D6");
                 runtime = Path.Combine(runtimeRoot, target);
-                Directory.Move(Path.Combine(stage, "runtimes", runtimeName), runtime);
+                PromoteRuntime(Path.Combine(stage, "runtimes", runtimeName), runtime);
                 if (!RuntimeWorks(runtime))
                     throw new InvalidOperationException("The bundled Windows runtime could not start.");
             }
@@ -174,6 +175,27 @@ internal static class WindowsSetup
             try { Directory.Delete(stage, true); }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+        }
+    }
+
+    private static void PromoteRuntime(string source, string destination)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Directory.Move(source, destination);
+                return;
+            }
+            catch (Exception error)
+            {
+                int windowsError = error.HResult & 0xFFFF;
+                bool temporarilyInUse = error is UnauthorizedAccessException ||
+                    (error is IOException && (windowsError == 5 || windowsError == 32 || windowsError == 33));
+                if (!temporarilyInUse || attempt >= 4)
+                    throw;
+            }
+            Thread.Sleep(80 << attempt);
         }
     }
 

@@ -1,7 +1,9 @@
 """Regression checks for changing maps and external telemetry."""
 
 from base64 import urlsafe_b64encode
+from collections import deque
 from concurrent.futures import Future
+from ctypes import POINTER, c_double, c_void_p, cast
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import asdict, replace
 from hashlib import sha256
@@ -10,7 +12,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic, sleep
+from time import monotonic, perf_counter, sleep
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 from zipfile import ZipFile
@@ -20,21 +22,29 @@ import os
 import socket
 import sys
 import unittest
+from weakref import ref
 
 from app_updates import AppBuild, RELEASE_FILE, UpdateAsset, download_update, find_update, read_bundle
 from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, MOTION_PACKET, MotionPortError,
-                         MotionReceiver, Pose, decode_motion, load_level, read_motion_settings)
+                         MotionReceiver, Pose, decode_motion, load_level, previous_multiplayer_state, read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
-from drift import ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, RoadGraph, Route, RouteStore, markers_for, move_waypoint, plan_route, read_route, route_start_pose
+from drift import (ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, Polyline, RoadGraph, Route, RouteStore, markers_for,
+                   move_waypoint, plan_route, read_route, road_plan, route_start_pose, sample)
 from drift_arrows import ARROW_MODES, DRIFT_COLOR, ROUTE_COLORS, RoadArrows, marker_color
 from drift_editor import DriftEditor
 from install_overlay import INSTALL_FILES, copy_legacy_sync, documents_install, install
 from live_reload import ReloadSession, background_process_options, read_saved_state
-from map_cache import encode_portable, map_fingerprint, read_cache, write_bytes
+from map_cache import (DRIVING_TILE_XPRESS, RASTER_MAGIC, RASTER_XPRESS_MAGIC, driving_tile_pack_path,
+                       encode_portable, map_fingerprint, raster_cache_path, read_cache, read_driving_tile,
+                       read_driving_tile_pack, read_raster, write_bytes, write_driving_tile_pack,
+                       write_driving_tiles, write_raster, xpress_api, xpress_buffer)
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
-from map_preview import MapPreview, MapViewport, PreviewRoadCache, draw_preview, fitted_view
+from map_preview import (MapPreview, MapViewport, NativePreview, PreviewRoadCache, PreviewTexturePatch, PreviewTextureRef,
+                         SoftwareDrivingSurface, draw_preview, draw_preview_frame, fitted_view, shared_route_ends)
 from minimap_overlay import (APP_UPDATE_INTERVAL, Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
                              relay_sync_folder, show_overlay_window, startup_relay_account)
+import native_raster
+from native_raster import available as native_raster_available, pack_pixels, project_rgb, resize_rgb
 from relay_browser import RelayRouteBrowser
 from relay_catalog import (BRIDGE_FORMAT, CatalogError, CatalogRoute, FolderCatalog, find_routes, map_label,
                            follow_route, preview_route, preview_viewport, published_history, remove_upload,
@@ -47,13 +57,575 @@ from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, dow
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
                           set_offline_mode, sync_key_path, upload)
 from PIL import Image, ImageChops, ImageColor, ImageDraw
-from render import (DrivingViewport, Layer, MapLayers, draw_backdrop, draw_map, draw_route, draw_trail, map_projection,
-                    paint_grid, terrain_layer)
-from windows import HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WindowPlacement, ZoomKeys
+from render import (AnimatedDrivingMap, DrivingTexture, DrivingViewport, HardwareDrivingMap, Layer, MapLayers, RoadRaster, draw_backdrop,
+                    draw_map, draw_preview_outline, draw_route, draw_trail, driving_route_texture, grid_spacing_for, map_projection, paint_grid,
+                    prepare_driving_texture, shift_preview_backdrop, terrain_layer)
+from windows import (HWND_BOTTOM, HWND_TOPMOST, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOPMOST,
+                     RawInput, WindowPlacement, ZoomKeys)
 import ui_theme as theme
 
 
 class OverlayTests(unittest.TestCase):
+    def test_driving_trail_native_order_survives_wrap_and_respawn(self):
+        trail = native_raster.DrivingTrail(3)
+        renderer = native_raster.NativeTrail()
+        target = SimpleNamespace(target=c_void_p(1), trail_brush=c_void_p(2))
+        viewport = (-3, 8), (1.2, 0.1), (700, 600)
+
+        def read_points(_target, _brush, address, count, *_viewport):
+            data = cast(address, POINTER(c_double))
+            self.assertEqual(tuple(data[:count * 3]), tuple(value for point in trail for value in point))
+
+        with patch("native_raster._trail", side_effect=read_points) as draw:
+            for point in ((0, 0, True), (2, 3, False), (4, 5, False), (8, 9, True), (10, 11, False)):
+                trail.append(point)
+                self.assertTrue(renderer.draw(target, trail, *viewport))
+            self.assertEqual(tuple(trail), ((4, 5, False), (8, 9, True), (10, 11, False)))
+            self.assertEqual(trail[-1], (10, 11, False))
+            self.assertEqual(draw.call_count, 4)
+            trail.clear()
+            trail.append((-150, 120, True))
+            self.assertTrue(renderer.draw(target, trail, *viewport))
+            self.assertEqual(draw.call_count, 4)
+            trail.append((-130, 100, False))
+            self.assertTrue(renderer.draw(target, trail, *viewport))
+            self.assertEqual(draw.call_count, 5)
+
+    def test_native_trail_retains_unchanged_points_and_packs_mutated_points(self):
+        trail = native_raster.NativeTrail()
+        target = SimpleNamespace(target=c_void_p(1), trail_brush=c_void_p(2))
+        points = [[0, 0, True], [2, 3, False], [4, 5, False]]
+        viewport = (-3, 8), (1.2, 0.1), (700, 600)
+        with patch("native_raster._trail", return_value=None) as draw:
+            self.assertTrue(trail.draw(target, points, *viewport))
+            packed = draw.call_args.args[2]
+            self.assertTrue(trail.draw(target, points, *viewport))
+            self.assertIs(draw.call_args.args[2], packed)
+            points[1][0] = 35
+            self.assertTrue(trail.draw(target, points, *viewport))
+            self.assertIsNot(draw.call_args.args[2], packed)
+            self.assertEqual(tuple(draw.call_args.args[2]), (0, 0, 1, 35, 3, 0, 4, 5, 0))
+        with patch("native_raster._trail", None):
+            self.assertFalse(trail.draw(target, points, *viewport))
+
+    @unittest.skipUnless(native_raster._filter is not None, "requires the optional Windows driving filter")
+    def test_driving_filter_stays_close_to_exact_and_rejects_uncovered_views(self):
+        image = Image.new("RGB", (720, 680), "#152331")
+        draw = ImageDraw.Draw(image)
+        draw.line(((19, 14), (664, 640)), fill="#a6b8bb", width=8)
+        draw.line(((35, 612), (675, 26)), fill="#b09b76", width=4)
+        layer = Layer(image, -180, 170, 2)
+        size = 380, 320
+        for angle in (-1.4, -0.27, 0, 0.45, 2.6):
+            matrix = layer.affine(size, 0, 0, 1.85, angle)
+            exact = project_rgb(image, size, matrix)
+            filtered = project_rgb(image, size, matrix, filtered=True)
+            self.assertIsNotNone(filtered)
+            self.assertLessEqual(max(high for _, high in ImageChops.difference(filtered, exact).getextrema()), 2)
+        clipped = layer.affine(size, 177, 167, 1.85, 0.45)
+        self.assertIsNone(project_rgb(image, size, clipped, filtered=True))
+
+    def test_north_up_filter_preserves_fixed_point_interpolation(self):
+        image = Image.new("RGB", (432, 347))
+        image.paste(Image.linear_gradient("L").rotate(29).convert("RGB").resize(image.size))
+        source = image.load()
+        size = 321, 241
+        unit = 1 << 20
+
+        def blend(left, right, weight):
+            return (left * (256 - weight) + right * weight + 128) >> 8
+
+        for factor, left, top in ((1, 25.375, 19.125), (1.125, 25.375, 19.125),
+                                  (-1, 398.75, 295.625)):
+            matrix = factor, 0, left, 0, factor, top
+            filtered = project_rgb(image, size, matrix, filtered=True)
+            if filtered is None and native_raster._filter is None:
+                self.skipTest("The Windows filtered raster runtime is unavailable")
+            self.assertIsNotNone(filtered)
+            for x in (0, 1, 3, 4, 5, 159, 319, 320):
+                for y in (0, 1, 71, 239, 240):
+                    sx = round((factor * 0.5 + left - 0.5) * unit) + x * round(factor * unit)
+                    sy = round((factor * (y + 0.5) + top - 0.5) * unit)
+                    ix, iy = sx >> 20, sy >> 20
+                    wx, wy = (((value & (unit - 1)) + 2048) >> 12 for value in (sx, sy))
+                    p, q, r, s = (source[point] for point in
+                                  ((ix, iy), (ix + 1, iy), (ix, iy + 1), (ix + 1, iy + 1)))
+                    expected = tuple(blend(blend(a, b, wx), blend(c, d, wx), wy)
+                                     for a, b, c, d in zip(p, q, r, s))
+                    self.assertEqual(filtered.getpixel((x, y)), expected)
+
+    def test_large_texture_packing_keeps_color_and_alpha_bytes(self):
+        gradient = Image.linear_gradient("L").resize((329, 257))
+        reverse = gradient.transpose(Image.Transpose.FLIP_TOP_BOTTOM)
+        rgb = Image.merge("RGB", (gradient, Image.new("L", gradient.size, 37), reverse))
+        rgba = rgb.copy()
+        rgba.putalpha(gradient)
+        for image, layouts in ((rgb, ("BGRX", "RGBX")), (rgba.convert("RGBa"), ("BGRa", "RGBa"))):
+            for layout in layouts:
+                with self.subTest(layout=layout):
+                    expected = image.tobytes("raw", layout)
+                    self.assertEqual(pack_pixels(image, layout), expected)
+                    original = Image._getencoder
+                    with patch.object(Image, "_getencoder", side_effect=[TypeError, original(image.mode, "raw", (layout,))]):
+                        self.assertEqual(pack_pixels(image, layout), expected)
+
+    def test_display_pose_only_predicts_short_translation_and_turns(self):
+        pose = Pose(20, 30, 120, 50, 0.5, (30, -40))
+        self.assertIs(pose.for_display(-0.01), pose)
+        self.assertEqual(pose.for_display(0.02), replace(pose, x=20.6, y=29.2))
+        self.assertEqual(pose.for_display(2), pose.for_display(0.032))
+        stationary = replace(pose, speed=0.01, velocity=(0.01, 0))
+        self.assertIs(stationary.for_display(0.032), stationary)
+        self.assertEqual(stationary.for_display(0.02, 0.5), replace(stationary, heading=0.51))
+
+    def test_display_pose_can_bridge_slower_samples_with_a_bounded_prediction(self):
+        pose = Pose(20, 30, 120, 50, 0.5, (30, -40))
+        self.assertEqual(pose.for_display(0.05, sample_interval=0.05), replace(pose, x=21.5, y=28))
+        self.assertEqual(pose.for_display(0.5, sample_interval=0.3),
+                         pose.for_display(0.075, sample_interval=0.3))
+
+    def test_camera_heading_uses_the_short_arc_and_clears_a_stale_rate(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.camera_yaw = overlay.camera_received_at = None
+        with patch("minimap_overlay.time.perf_counter", side_effect=[15, 15.05, 15.7]):
+            overlay.accept_camera_heading(math.pi - 0.05)
+            self.assertEqual(overlay.camera_heading_rate, 0)
+            overlay.accept_camera_heading(-math.pi + 0.05)
+            self.assertAlmostEqual(overlay.camera_heading_rate, 2)
+            overlay.accept_camera_heading(-math.pi + 0.08)
+            self.assertEqual(overlay.camera_heading_rate, 0)
+
+    def test_driving_texture_retains_road_pixels_and_crops_route_without_moving_it(self):
+        image = Image.new("RGB", (400, 400), "#152a3b")
+        layer = Layer(image, -100, 100, 2)
+        roads = RoadRaster(layer, 0, 0, 2, 100, 40, True, 10)
+        view = DrivingViewport((160, 120), (0, 0), 2, 0)
+        line = ((-21, 0, 0, 7), (21, 0, 0, 7))
+        route = Plan(list(line), [Leg(line, 42, True, ())], 42, line=line)
+        region = prepare_driving_texture(view, None, roads, route, False)
+        self.assertEqual(region.size, (400, 400))
+        self.assertEqual(region.backdrop, image.tobytes("raw", "BGRX"))
+        self.assertTrue(region.contains(0, 0, 50))
+        self.assertFalse(region.contains(75, 0, 50))
+        left, top, right, bottom = region.route_box
+        self.assertEqual((left, right), (158, 243))
+        decoded = Image.frombytes("RGBA", (right - left, bottom - top), region.route, "raw", "BGRA")
+        self.assertEqual(decoded.getpixel((200 - left, 200 - top)), ImageColor.getcolor(SAVED_COLOR, "RGBA"))
+
+    def test_sparse_driving_route_matches_the_full_raster(self):
+        points = tuple((i * 0.47 - 29.11, 7 * math.sin(i / 9), 0, 7) for i in range(121))
+        guide = tuple((x + 1.6, y - 2.4, z, width) for x, y, z, width in points)
+        leg = Leg(points, 65, True, guide)
+        size, density, scale = (920, 760), 3.2, 2.9
+        for line in (points, ()):
+            route = Plan([points[0], points[-1]], [leg], 65, line)
+            for left, top in ((-80.14, 47.19), (-19.82, 4.11), (-310.25, 46.1), (500, 570)):
+                with self.subTest(continuous=bool(line), left=left, top=top):
+                    width, height = size
+                    bounds = left, top - height / density, left + width / density, top
+                    full = Image.new("RGBA", size)
+                    draw_route(ImageDraw.Draw(full), route, lambda x, y: ((x - left) * density, (top - y) * density),
+                               width, height, True, True, None, bounds=bounds, view_bounds=bounds,
+                               scale=scale, compact=True, stroke_scale=density / scale)
+                    box = full.getbbox()
+                    pixels = pack_pixels(full.crop(box).convert("RGBa"), "BGRa") if box else None
+                    self.assertEqual(driving_route_texture(route, size, left, top, density, scale, True),
+                                     (pixels, box))
+
+    def test_driving_texture_reuses_only_pixel_aligned_terrain(self):
+        world = Image.new("RGB", (512, 512), "#152a3b")
+        paint = ImageDraw.Draw(world)
+        paint.line((8, 63, 433, 296), fill="#abcdef", width=9)
+        paint.ellipse((56, 292, 300, 470), fill="#437964")
+        original = world.crop((0, 42, 400, 442))
+        shifted = world.crop((72, 0, 472, 400))
+        old = RoadRaster(Layer(original, -100, 100, 2), 0, 0, 2, 100, 40, True, 10)
+        new = RoadRaster(Layer(shifted, -64, 121, 2), 36, 21, 2, 100, 40, True, 10)
+        view = DrivingViewport((160, 120), (36, 21), 2, 0)
+        previous = prepare_driving_texture(view, None, old, None, False)
+        current = prepare_driving_texture(view, None, new, None, False, previous)
+        self.assertFalse(current.backdrop)
+        reuse = current.overlap
+        landed = Image.new("RGB", shifted.size)
+        landed.paste(original.crop(reuse.source_box), reuse.destination)
+        for (x1, y1, x2, y2), pixels in reuse.patches:
+            patch_image = Image.frombytes("RGB", (x2 - x1, y2 - y1), pixels, "raw", "BGRX")
+            landed.paste(patch_image, (x1, y1))
+        self.assertEqual(landed.tobytes(), shifted.tobytes())
+        fractional = replace(new, layer=Layer(shifted, -64.125, 121, 2))
+        current = prepare_driving_texture(view, None, fractional, None, False, previous)
+        self.assertIsNone(current.overlap)
+        self.assertEqual(current.backdrop, shifted.tobytes("raw", "BGRX"))
+
+    def test_driving_overlap_checks_the_rendered_road_style_even_when_zoom_changes(self):
+        image = Image.new("RGB", (512, 512), "#243849")
+        owner = object()
+        old = RoadRaster(Layer(image.crop((0, 0, 320, 320)), -80, 80, 2), 0, 0,
+                         2, 80, 20, True, 10, driving_owner=owner)
+        new = RoadRaster(Layer(image.crop((40, 20, 420, 400)), -60, 70, 2), 35, -25,
+                         1.85, 95, 20, True, 10, driving_owner=owner)
+        view = DrivingViewport((160, 120), (35, -25), 1.85, .2)
+        previous = prepare_driving_texture(replace(view, center=(0, 0)), None, old, None, False)
+        next_texture = prepare_driving_texture(view, None, new, None, False, previous)
+        self.assertIs(next_texture.overlap.previous, previous)
+        self.assertNotEqual(next_texture.size, previous.size)
+        for changed in (replace(new, scale=1), replace(new, grid_spacing=25),
+                        replace(new, driving_owner=object())):
+            result = prepare_driving_texture(view, None, changed, None, False, previous)
+            self.assertIsNone(result.overlap)
+            self.assertEqual(result.backdrop, changed.backdrop_pixels)
+
+    def test_driving_texture_tests_the_actual_rotated_view_footprint(self):
+        image = Image.new("RGB", (200, 200), "#26364a")
+        roads = RoadRaster(Layer(image, -50, 50, 2), 0, 0, 2, 50, 30, True, 10)
+        view = DrivingViewport((180, 80), (0, 28), 2, 0)
+        texture = prepare_driving_texture(view, None, roads, None, False)
+        self.assertEqual(texture.backdrop, image.tobytes("raw", "BGRX"))
+        self.assertFalse(texture.contains(*view.center, math.hypot(*view.size) / (2 * view.scale)))
+        self.assertTrue(texture.covers_view(*view.center, *view.world_half_extents))
+        turned = replace(view, rotation=math.pi / 2)
+        self.assertFalse(texture.covers_view(*turned.center, *turned.world_half_extents))
+        self.assertFalse(roads.covers_view(*turned.center, *turned.world_half_extents))
+
+    def test_driving_hardware_replaces_the_whole_map_with_detail_when_ready(self):
+        surface = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        surface.target = Mock()
+        surface.region = DrivingTexture((300, 300), -75, 75, 2, b"", None, None)
+        surface.scope = "fixture"
+        surface.job = surface.requested = surface.last_draw = None
+        surface.resume_region = None
+        surface.visible = surface.copy_backdrop = True
+        surface.worker = Mock()
+        surface.draw = Mock()
+        scene = SimpleNamespace(driving_layer=SimpleNamespace(pixels_per_metre=1), segments=(object(),))
+        tile = RoadRaster(Layer(Image.new("RGB", (300, 300)), -75, 75, 2), 0, 0, 2, 75, 30, True, 10)
+        view = DrivingViewport((180, 80), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 20, 0)
+        stale = replace(tile, layer=replace(tile.layer, left=-135), x=-60)
+        self.assertTrue(surface._present("fixture", view, pose, scene, stale, (), None, False))
+        surface.worker.submit.assert_not_called()
+        surface.draw.assert_called_once()
+        self.assertTrue(surface._present("fixture", view, pose, scene, tile, (), None, False))
+        surface.worker.submit.assert_called_once_with(
+            prepare_driving_texture, view, scene, tile, None, False, surface.region)
+        surface.draw.assert_called_once()
+
+    def test_hardware_zoom_keeps_coverage_without_using_a_stale_route_or_overview(self):
+        surface = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        surface.target = Mock()
+        surface.region = DrivingTexture((600, 600), -150, 150, 2, b"", None, None, 10)
+        surface.scope = ("fixture", 1, 2, 3, False)
+        surface.job = surface.requested = surface.last_draw = None
+        surface.resume_region = None
+        surface.visible = surface.copy_backdrop = True
+        surface.worker = Mock()
+        surface.draw = Mock()
+        scene = SimpleNamespace(driving_layer=SimpleNamespace(pixels_per_metre=1), segments=(object(),))
+        view = DrivingViewport((180, 80), (0, 0), 1.5, 0)
+        pose = Pose(0, 0, 0, 20, 0)
+        scope = ("fixture", 1, 1.5, 3, False)
+
+        self.assertTrue(surface._present(scope, view, pose, scene, None, (), None, False))
+        surface.draw.assert_called_once()
+        surface.worker.submit.assert_not_called()
+        self.assertEqual(surface.scope[2], 2)
+
+        tile = RoadRaster(Layer(Image.new("RGB", (600, 600)), -150, 150, 2), 0, 0, 1.5, 150, 30, True, 20)
+        self.assertTrue(surface._present(scope, view, pose, scene, tile, (), None, False))
+        surface.worker.submit.assert_called_once_with(prepare_driving_texture, view, scene, tile, None, False, None)
+
+        for rejected_scope, rejected_view in (
+            (("fixture", 1, 1.5, 4, False), view),
+            (("fixture", 1, 1.5, 3, True), view),
+            (("fixture", 2, 1.5, 3, False), view),
+            (("fixture", 1, 2.1, 3, False), replace(view, scale=2.1)),
+            (scope, replace(view, center=(145, 0))),
+        ):
+            with self.subTest(scope=rejected_scope, view=rejected_view):
+                surface.job = None
+                self.assertFalse(surface._present(rejected_scope, rejected_view, pose, scene, None, (), None, False))
+        surface.draw.assert_called_once()
+
+    def test_zoom_accepts_a_detailed_raster_when_only_the_sampling_margin_fits(self):
+        surface = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        surface.target = Mock()
+        surface.region = DrivingTexture((320, 320), -100, 100, 1.6, b"", None, None, 10)
+        surface.scope = ("fixture", 1, 1.6, 3, False)
+        surface.job = surface.requested = surface.last_draw = surface.resume_region = None
+        surface.visible = surface.copy_backdrop = True
+        surface.worker = Mock()
+        surface.draw = Mock()
+        scene = SimpleNamespace(driving_layer=None, segments=(object(),))
+        view = DrivingViewport((160, 160), (0, 0), 2, math.pi / 4)
+        pose = Pose(0, 0, 0, 20, 0)
+        scope = ("fixture", 1, 2, 3, False)
+        image = Image.new("RGB", (261, 261), (27, 43, 39))
+        layer = Layer(image, -58, 58, 2.25)
+        tile = RoadRaster(layer, 0, 0, 2, 58, 20, True, 10)
+        half_width, half_height = view.world_half_extents
+        self.assertTrue(tile.contains(0, 0, math.hypot(*view.size) / (2 * view.scale)))
+        self.assertFalse(tile.covers_view(0, 0, half_width + 8, half_height + 8))
+        job = Future()
+        surface.worker.submit.return_value = job
+
+        # Moving the viewport beyond the filter margin cannot reuse the tile.
+        shifted = replace(view, center=(1, 0))
+        surface._present(scope, shifted, pose, scene, tile, (), None, False)
+        surface.worker.submit.assert_not_called()
+        surface._present(scope, view, pose, scene, tile, (), None, False)
+        surface.worker.submit.assert_called_once_with(prepare_driving_texture, view, scene, tile, None, False, None)
+        texture = prepare_driving_texture(view, scene, tile, None, False)
+        self.assertEqual(texture.grid_spacing, 10)
+        self.assertEqual(texture.backdrop, tile.backdrop_pixels)
+        job.set_result(texture)
+        surface.upload = Mock()
+
+        def install(scope, _, region):
+            surface.scope, surface.region = scope, region
+
+        surface.upload.side_effect = install
+        self.assertTrue(surface._present(scope, view, pose, scene, tile, (), None, False))
+        surface.upload.assert_called_once_with(scope, view.size, texture)
+
+    def test_revisiting_a_zoom_uses_exact_detailed_road_and_route_pixels(self):
+        from present_lane import ThreadedDrivingMap
+
+        driver = ThreadedDrivingMap.__new__(ThreadedDrivingMap)
+        driver.scope = driver.region = driver.texture = driver.previous_zoom = None
+        driver.target = Mock()
+        driver.job = driver.resume_region = driver.last_draw = driver.requested = None
+        driver.visible = True
+        driver.ready_for_display = Mock(return_value=True)
+        driver.draw = Mock()
+        driver.worker = Mock()
+        street = bytes((32, 64, 80, 255)) * (320 * 320)
+        route = bytes((45, 20, 55, 160)) * 8
+        detailed = DrivingTexture((320, 320), -80, 80, 2, street, route, (2, 3, 6, 5), 10)
+        scope = ("stock-map", 1, 2, 10, False)
+        other = ("stock-map", 1, 3, 10, False)
+        view = DrivingViewport((170, 140), (0, 0), 2, math.pi / 9)
+        driver.upload(scope, view.size, detailed)
+        driver.upload(other, view.size, replace(detailed, backdrop=street, route=None, route_box=None))
+
+        self.assertFalse(driver.reuse_zoom_texture(other, view, None))
+        self.assertFalse(driver.reuse_zoom_texture(scope, replace(view, center=(75, 0)), None))
+        self.assertFalse(driver.reuse_zoom_texture(scope, view, SimpleNamespace(grid_spacing=5)))
+        self.assertTrue(driver._present(scope, view, Pose(0, 0, 0, 10, 0), None, None, (), None, False))
+        self.assertIs(driver.texture.backdrop, street)
+        self.assertIs(driver.texture.route, route)
+        self.assertEqual(driver.region.route_box, (2, 3, 6, 5))
+        self.assertEqual(driver.previous_zoom[0], other)
+        driver.worker.submit.assert_not_called()
+
+    def test_zoom_during_preparation_can_recover_only_compatible_finished_detail(self):
+        from present_lane import ThreadedDrivingMap
+
+        scope = ("stock-map", 1, 2, 10, False)
+        driver = ThreadedDrivingMap.__new__(ThreadedDrivingMap)
+        driver.previous_zoom = None
+        texture = DrivingTexture((200, 200), -50, 50, 2, b"road", None, None, 10)
+        job = Future()
+        job.set_result(texture)
+        for changed in (("stock-map", 2, 1, 10, False), ("stock-map", 1, 1, 11, False),
+                        ("stock-map", 1, 1, 10, True)):
+            driver.remember_unused_zoom(changed, scope, job)
+            self.assertIsNone(driver.previous_zoom)
+        active = ("stock-map", 1, 1, 10, False)
+        failed = Future()
+        failed.set_exception(OSError("outdated raster failed"))
+        driver.remember_unused_zoom(active, scope, failed)
+        driver.remember_zoom(scope, replace(texture, grid_spacing=None))
+        self.assertIsNone(driver.previous_zoom)
+        driver.remember_unused_zoom(active, scope, job)
+        self.assertEqual(driver.previous_zoom, (scope, texture))
+
+    def test_hidden_driving_region_stages_pixels_and_uploads_on_resume(self):
+        surface = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        surface.disabled = False
+        surface.target = Mock()
+        surface.scope = "fixture"
+        surface.region = DrivingTexture((320, 320), -80, 80, 2, b"", None, None)
+        surface.job = surface.resume_region = surface.last_draw = None
+        surface.resume_after = 0.0
+        surface.visible = True
+        surface.worker = Mock()
+        surface.draw = Mock()
+        scene = SimpleNamespace(driving_layer=SimpleNamespace(pixels_per_metre=1), segments=(object(),))
+        view = DrivingViewport((180, 80), (200, 0), 2, 0)
+        pose = Pose(200, 0, 0, 20, 0)
+        staged = DrivingTexture((500, 500), 75, 125, 2, b"", None, None)
+        job = Future()
+        surface.worker.submit.return_value = job
+
+        def upload(scope, size, region):
+            surface.scope, surface.region = scope, region
+
+        surface.upload = Mock(side_effect=upload)
+        surface.prepare_resume("fixture", view, scene, None, False, 10.0)
+        job.set_result(staged)
+        surface.prepare_resume("fixture", view, scene, None, False, 10.2)
+        surface.worker.submit.assert_called_once()
+        surface.upload.assert_not_called()
+        surface.draw.assert_not_called()
+
+        self.assertTrue(surface._present("fixture", view, pose, scene, None, (), None, False))
+        surface.upload.assert_called_once_with("fixture", view.size, staged)
+        surface.draw.assert_called_once()
+        self.assertIsNone(surface.resume_region)
+
+    def test_closing_hardware_hud_releases_a_target_still_initializing(self):
+        with patch("render.tk.Frame") as frame:
+            surface = HardwareDrivingMap(Mock(), Mock())
+        starting = Future()
+        self.assertTrue(starting.set_running_or_notify_cancel())
+        surface.target_job = starting
+
+        surface.close()
+        frame.return_value.destroy.assert_called_once()
+        self.assertIsNone(surface.target_job)
+        target = Mock()
+        starting.set_result(target)
+        target.close.assert_called_once()
+
+    def test_driving_hardware_retries_once_after_a_lost_target(self):
+        surface = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        surface.disabled = False
+        surface.retry_at = 0.0
+        surface.reset_target = Mock()
+        surface.close = Mock()
+        surface._present = Mock(side_effect=[OSError(0x8899000C, "device lost"), True,
+                                              OSError(5, "device unavailable")])
+        arguments = (None,) * 8
+        with patch("render.monotonic", side_effect=[10, 10.3, 10.6, 11, 11]):
+            self.assertFalse(surface.present(*arguments))
+            surface.reset_target.assert_called_once()
+            self.assertFalse(surface.present(*arguments))
+            self.assertTrue(surface.present(*arguments))
+            self.assertFalse(surface.present(*arguments))
+        self.assertTrue(surface.disabled)
+        surface.close.assert_called_once()
+
+    def test_animated_hud_reuses_motion_until_view_or_telemetry_changes(self):
+        from animated_hud import AnimatedHudTarget
+
+        surface = AnimatedDrivingMap.__new__(AnimatedDrivingMap)
+        surface.target = Mock(spec=AnimatedHudTarget)
+        surface.region = SimpleNamespace(left=-300, top=300, density=1, size=(600, 600))
+        surface.draw_annotations = Mock()
+        surface.sprites = {}
+        surface.last_draw = surface.last_prediction = None
+        view = DrivingViewport((300, 200), (0, 0), 1, 0)
+        pose = Pose(0, 0, 0, 30, 0, (30, 0))
+        surface.set_motion(10, 0, 0.04, pose, 0, None, (10, "vehicle", None))
+        with patch("render.draw_native_navigation"):
+            surface.draw(view, 0, 67, None, ())
+            surface.draw(view, 0, 67, None, ())
+            surface.target.present_view.assert_called_once()
+            surface.target.commit_layers.assert_called_once()
+            self.assertEqual(surface.draw_annotations.call_count, 2)
+
+            surface.invalidate()
+            surface.draw(view, 0, 67, None, ())
+            surface.draw(DrivingViewport((302, 200), (0, 0), 1, 0), 0, 67, None, ())
+            surface.set_motion(10.04, 0, 0.04, pose, 0, None, (10.04, "vehicle", None))
+            surface.draw(view, 0, 67, None, ())
+        self.assertEqual(surface.target.present_view.call_count, 4)
+        surface.target.commit_layers.assert_called_once()
+
+    def test_animated_hud_falls_back_to_the_regular_hardware_target(self):
+        from animated_hud import AnimatedHudTarget
+
+        surface = AnimatedDrivingMap.__new__(AnimatedDrivingMap)
+        surface.target = Mock(spec=AnimatedHudTarget)
+        surface.use_composition = True
+        surface.reset_target = Mock()
+        surface.recover_target(OSError("Compositor device lost"))
+        self.assertFalse(surface.use_composition)
+        surface.reset_target.assert_called_once()
+        with patch.object(HardwareDrivingMap, "create_target") as create:
+            self.assertIs(surface.create_target(123, (400, 300)), create.return_value)
+            create.assert_called_once_with(123, (400, 300))
+
+    def test_animated_hud_finishes_combined_annotations_and_supports_legacy_surfaces(self):
+        from animated_hud import AnimatedHudTarget
+
+        surface = AnimatedDrivingMap.__new__(AnimatedDrivingMap)
+        surface.target = Mock(spec=AnimatedHudTarget)
+        surface.region = None
+        surface.draw_annotations = Mock()
+        surface.prediction = Mock(return_value=(10, 0, 0, 0, 0))
+        surface.sprites = {}
+        view = DrivingViewport((300, 200), (0, 0), 1, 0)
+        target = surface.target
+
+        with patch("render.draw_native_navigation") as navigation:
+            target.begin_annotations.return_value = True
+            surface.draw(view, 0, 67, None, ())
+            self.assertEqual(target.method_calls[:3], [
+                call.begin_annotations(view.size), call.next_annotation(), call.end(),
+            ])
+            target.begin_layer.assert_not_called()
+
+            target.reset_mock()
+            target.begin_annotations.return_value = False
+            surface.draw(view, 0, 67, None, ())
+            self.assertEqual(target.method_calls[:5], [
+                call.begin_annotations(view.size), call.begin_layer(0, view.size), call.end(),
+                call.begin_layer(1, view.size), call.end(),
+            ])
+            target.next_annotation.assert_not_called()
+            self.assertEqual(navigation.call_count, 2)
+
+            target.reset_mock()
+            target.begin_annotations.return_value = True
+            navigation.side_effect = OSError("Could not draw annotations")
+            with self.assertRaises(OSError):
+                surface.draw(view, 0, 67, None, ())
+            target.end.assert_called_once()
+            target.present_view.assert_not_called()
+
+    def test_animated_road_upload_keeps_the_full_region_if_scrolling_fails(self):
+        from animated_hud import AnimatedHudTarget
+        from render import driving_texture_overlap
+
+        size = (30, 25)
+        previous = DrivingTexture(size, 0, 25, 1, b"", None, None, 25)
+        image = Image.new("RGB", size, (63, 93, 105))
+        overlap = driving_texture_overlap(previous, image, 3, 25, 1, 25)
+        region = DrivingTexture(size, 3, 25, 1, b"", None, None, 25, overlap)
+        target = AnimatedHudTarget.__new__(AnimatedHudTarget)
+        target.animation = c_void_p(1)
+        target.library = Mock()
+        target.library.minimap_animated_scroll.return_value = -1
+        expected = native_raster.pack_pixels(image, "BGRX")
+        self.assertEqual(target.update_backdrop(region, previous), expected)
+        target.library.minimap_animated_scroll.assert_called_once()
+        target.library.reset_mock()
+        self.assertEqual(target.update_backdrop(region, None), expected)
+        target.library.minimap_animated_scroll.assert_not_called()
+
+    def test_native_frame_marks_the_overlay_ready_for_the_update_launcher(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.args = SimpleNamespace(demo=True)
+        overlay.orientation = "vehicle"
+        overlay.camera = overlay.camera_yaw = overlay.scene = overlay.roads = overlay.catalog = None
+        overlay.camera_available = overlay.drift_guidance = False
+        overlay.drift = SimpleNamespace(allowed=False)
+        overlay.level = "fixture"
+        overlay.pose = Pose(0, 0, 0, 20, 0)
+        overlay.map_viewport = Mock(return_value=(None, 160))
+        overlay.trail = ()
+        overlay.hardware_map = SimpleNamespace(disabled=False, present=Mock(return_value=True))
+        overlay.software_presentation, overlay.software_surface = False, None
+        overlay.software_zoom_frame = None
+        overlay.navigation = Mock()
+        overlay.frame_job = None
+        overlay.last_render = 0
+        overlay.update_hud_chrome = Mock()
+        overlay.render(350, 300, 2.5)
+        overlay.hardware_map.present.assert_called_once()
+        self.assertEqual(overlay.last_render, 2.5)
+
     def test_driving_frames_keep_one_job_and_discard_a_frame_after_the_view_changes(self):
         overlay = Overlay.__new__(Overlay)
         overlay.args = SimpleNamespace(demo=True)
@@ -69,6 +641,8 @@ class OverlayTests(unittest.TestCase):
         overlay.map_viewport = Mock(return_value=(None, 160))
         overlay.frame_job = overlay.frame_key = overlay.hud_chrome = None
         overlay.driving_frame = None
+        overlay.software_presentation, overlay.software_surface = False, None
+        overlay.software_zoom_frame = None
         overlay.image_position = (0, 0)
         overlay.navigation = Mock()
         overlay.redraw = True
@@ -112,6 +686,53 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(overlay.photo_type.call_count, 1)
         self.assertEqual(overlay.hud_worker.submit.call_args.args[4], 148.8)
 
+    def test_software_turn_keeps_its_deadline_and_uses_the_same_bounded_angle_for_map_and_view(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.args = SimpleNamespace(demo=False)
+        overlay.orientation, overlay.level = "vehicle", "fixture"
+        overlay.camera = overlay.camera_yaw = overlay.catalog = overlay.scene = None
+        overlay.camera_available = overlay.camera_online_block = overlay.drift_guidance = False
+        overlay.roads = object()
+        overlay.drift = SimpleNamespace(allowed=False)
+        overlay.arrow_status = overlay.motion_settings = None
+        overlay.software_presentation = True
+        overlay.software_surface = overlay.software_frame = overlay.software_zoom_frame = None
+        overlay.trail = ()
+        overlay.navigation = Mock()
+        overlay.position_hud_image = Mock()
+        overlay.hud_worker = Mock()
+        overlay.draw_map = overlay.update_hud_chrome = Mock()
+        overlay.software_raster_is_detailed = Mock(return_value=True)
+        overlay.pose = Pose(0, 0, 0, 100, 0.2)
+        overlay.pose_received_at, overlay.pose_sample_interval, overlay.pose_heading_rate = 10, 1 / 60, 4.0
+        overlay.map_viewport = Mock(return_value=(None, 60))
+        overlay.frame_job = overlay.frame_key = None
+        overlay.next_render, overlay.last_render, overlay.redraw = 10.0, 9.96, False
+        scope = ("fixture", id(None), 850, 780, "vehicle", None, id(None), False, False, True, 60)
+        overlay.driving_frame = scope, DrivingViewport((850, 780), (0, 0), 6.5, 0)
+        with patch("minimap_overlay.time.perf_counter", return_value=10.005):
+            overlay.render(850, 780, 10.005)
+
+        angle = overlay.hud_worker.submit.call_args.args[3]
+        self.assertAlmostEqual(overlay.next_render, 10.0 + 1 / 30)
+        self.assertAlmostEqual(angle, 0.225)
+        self.assertEqual(overlay.frame_job[2].rotation, angle)
+        self.assertTrue(overlay.frame_job[2].needs_frame((0, 0), 0.222))
+        self.assertEqual(overlay.pose.heading, 0.2)
+
+        overlay.driving_frame = scope, overlay.frame_job[2]
+        overlay.frame_job = None
+        overlay.redraw = True
+        with patch("minimap_overlay.time.perf_counter", return_value=10.04):
+            overlay.render(850, 780, 10.04)
+        self.assertEqual(overlay.frame_job[2].rotation, angle)
+
+        overlay.frame_job = None
+        overlay.redraw = True
+        with patch("minimap_overlay.time.perf_counter", return_value=10.12):
+            overlay.render(850, 780, 10.12)
+        self.assertEqual(overlay.frame_job[2].rotation, overlay.pose.heading)
+
     def test_scrolling_hud_keeps_car_aligned_with_the_map_when_the_margin_runs_out(self):
         view = DrivingViewport((300, 250), (10, 20), 2, math.pi / 2)
         project = map_projection(view.raster_size, *view.center, view.scale, view.rotation)
@@ -142,6 +763,22 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(draw.line.call_count, 2)  # One route stroke and its outline.
         self.assertEqual(draw.line.call_args.args[0][0], (448, 0))
         self.assertEqual(draw.line.call_args.args[0][-1], (576, 0))
+
+    def test_preview_curved_outline_matches_pillow_at_fractional_edges(self):
+        path = [(-18, 9.25), (-2.75, 21.4), (0.1, 20.7), (12.5, 16.25), (12.5, 16.25),
+                (24.4, 44.75), (19.1, 43.7), (43.5, 9.2), (56.01, -4.23), (44.7, -1.25),
+                (31.15, 12.9), (5.2, 31.85), (-1.6, 29.75), (-4, 45)]
+        size = 48, 40
+        for mode in ("RGB", "RGBA"):
+            before = Image.new(mode, size)
+            ImageDraw.Draw(before).line(path, fill="#102437", width=6, joint="curve")
+            for use_internal_arc in (True, False):
+                after = Image.new(mode, size)
+                draw = ImageDraw.Draw(after)
+                if not use_internal_arc:
+                    draw = SimpleNamespace(line=draw.line, pieslice=draw.pieslice)
+                draw_preview_outline(draw, path, path, (0, 0), (0, 0, size[0] - 1, size[1] - 1))
+                self.assertEqual(after.tobytes(), before.tobytes())
 
     def test_long_route_reuses_stroke_and_skips_offscreen_guidance_without_changing_pixels(self):
         size = 360, 180
@@ -206,6 +843,25 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(layer.image.mode, "RGBa")
         self.assertEqual(layer.project(size, 0, 0, 1, angle).tobytes(), expected.tobytes())
 
+    @unittest.skipUnless(native_raster_available(), "requires the Windows raster library")
+    def test_native_rotation_matches_pillow_inside_and_at_the_texture_edge(self):
+        image = Image.new("RGB", (512, 512), "#293546")
+        draw = ImageDraw.Draw(image)
+        for x in range(5, 512, 17):
+            draw.line((x, 0, 511 - x, 511), fill=(x % 180, 181, 230), width=3)
+        layer = Layer(image, -256, 256, 1)
+        size = (342, 256)
+        completed = []
+        for x, y, angle in ((0, 0, 0.31), (0, 0, -1.71), (173, 171, 0.44), (-170, -189, -0.87)):
+            with self.subTest(x=x, y=y, angle=angle):
+                matrix = layer.affine(size, x, y, 1, angle)
+                expected = image.transform(size, Image.Transform.AFFINE, matrix, Image.Resampling.BILINEAR)
+                actual = project_rgb(image, size, matrix)
+                self.assertIsNotNone(actual)
+                completed.append((actual, expected.tobytes()))
+        for actual, expected in completed:
+            self.assertEqual(actual.tobytes(), expected)
+
     def test_opaque_projection_preserves_atlas_pixels_and_leaves_edge_fades_to_compositing(self):
         atlas = Image.new("RGBA", (55, 65))
         draw = ImageDraw.Draw(atlas)
@@ -221,6 +877,21 @@ class OverlayTests(unittest.TestCase):
             self.assertLessEqual(max(high for _, high in error.getextrema()), 1)
         self.assertIsNone(layer.project_opaque((48, 35), -20, 25, 4.5, 0.4))
 
+    def test_native_preview_resize_matches_pillow_for_fractional_rgb_and_alpha_crops(self):
+        image = Image.new("RGBA", (747, 541), (28, 48, 72, 255))
+        draw = ImageDraw.Draw(image)
+        for start in range(11, 730, 29):
+            draw.line((start, 0, 742 - start, 540), fill=(149, start % 230, 216, start % 240), width=9)
+        for source in (image.convert("RGB"), image.convert("RGBa")):
+            for size, box in (((656, 416), (0, 0, 747, 541)),
+                              ((718, 462), (17.311, 28.716, 571.439, 432.113))):
+                with self.subTest(mode=source.mode, size=size):
+                    actual = resize_rgb(source, size, box)
+                    if actual is None:
+                        self.skipTest("requires the native Windows resize routine and SSE4.1")
+                    expected = source.resize(size, Image.Resampling.BILINEAR, box=box)
+                    self.assertEqual(actual.tobytes(), expected.tobytes())
+
     def test_opaque_terrain_resize_preserves_colors_and_checks_filter_neighbours(self):
         image = Image.new("RGBA", (24, 24), (32, 78, 99, 255))
         ImageDraw.Draw(image).rectangle((9, 6, 19, 16), fill=(73, 92, 108, 255))
@@ -231,6 +902,107 @@ class OverlayTests(unittest.TestCase):
         expected = layer.image.resize(size, Image.Resampling.BILINEAR, box=box).convert("RGBA").convert("RGB")
         self.assertEqual(layer.resize_opaque(size, box).tobytes(), expected.tobytes())
         self.assertIsNone(layer.resize_opaque(size, (5, 5, 17, 17)))
+
+    def test_sparse_road_blending_keeps_alpha_pixels_at_tile_edges(self):
+        roads = Image.new("RGBA", (786, 610))
+        draw = ImageDraw.Draw(roads)
+        draw.line((0, 15, 785, 534), fill=(180, 148, 99, 223), width=3)
+        draw.line((11, 503, 785, 14), fill=(114, 194, 240, 255), width=11)
+        draw.line((302, 40, 302, 540), fill=(201, 96, 180, 27), width=5)
+        ground = Image.linear_gradient("L").resize((800, 640)).convert("RGB")
+        expected = ground.copy()
+        box, size, position = (13.25, 7.45, 766.10, 594.37), (746, 591), (19, 28)
+        Layer(roads, 0, 0, 1).paint_resized(expected, size, box, position)
+        Layer(roads, 0, 0, 1, sparse=True).paint_resized(ground, size, box, position)
+        self.assertEqual(ground.tobytes(), expected.tobytes())
+
+    def test_guided_edit_keeps_the_road_base_and_restores_the_guide_under_waypoints(self):
+        points = tuple((i, 3 * math.sin(i / 19), 12, 8) for i in range(-180, 181))
+        original_guide = [(x, y + 2, z, width) for x, y, z, width in points]
+        revised_guide = [(x, y + 2 + (1.9 if -25 < x < 30 else 0), z, width)
+                         for x, y, z, width in points]
+        pins = [points[40], points[180], points[315]]
+        leg = Leg(list(points), 360, True, original_guide)
+        original = Plan(pins, [leg], 360, points)
+        revised = replace(original, legs=[replace(leg, guide=revised_guide)])
+        cache = PreviewRoadCache()
+        args = draw_map, (560, 410), None
+        options = {"padding": 56, "road_cache": cache, "native": True}
+        before, _ = draw_preview_frame(*args, original, False, (0, 0), 185, selected_waypoint=1,
+                                        drift_guide=True, edit=True, **options)
+        base = cache.editor_base
+        changed, patch = draw_preview_frame(*args, revised, False, (0, 0), 185, selected_waypoint=1,
+                                             drift_guide=True, edit=True, **options)
+        self.assertIs(cache.editor_base, base)
+        self.assertIs(patch.source, before)
+        self.assertTrue(patch.pixels)
+        expected, _ = draw_preview_frame(*args, revised, False, (0, 0), 185, selected_waypoint=1,
+                                          drift_guide=True, **options)
+        self.assertEqual(changed.tobytes(), expected.tobytes())
+
+        cache.editor_frame.select(2)
+        selected, _ = draw_preview_frame(*args, revised, False, (0, 0), 185, selected_waypoint=2,
+                                          drift_guide=True, **options)
+        self.assertEqual(changed.tobytes(), selected.tobytes())
+        hidden, patch = draw_preview_frame(*args, revised, False, (0, 0), 185, selected_waypoint=2,
+                                            edit=True, **options)
+        self.assertIs(cache.editor_base, base)
+        self.assertIs(patch.source, changed)
+        expected, _ = draw_preview_frame(*args, revised, False, (0, 0), 185, selected_waypoint=2, **options)
+        self.assertEqual(hidden.tobytes(), expected.tobytes())
+
+        mixed = replace(revised, legs=[*revised.legs, Leg(list(reversed(points)), 360, False, original_guide[::-1])])
+        embedded, _ = draw_preview_frame(*args, mixed, False, (0, 0), 185, drift_guide=True,
+                                          edit=True, **options)
+        expected, _ = draw_preview_frame(*args, mixed, False, (0, 0), 185, drift_guide=True, **options)
+        self.assertEqual(embedded.tobytes(), expected.tobytes())
+
+    def test_edited_route_sections_match_full_index_after_insertions_and_truncation(self):
+        points = tuple((i * 0.7, 34 * math.sin(i / 51), 13, 6) for i in range(517))
+        previous = Polyline(points)
+        replacement = tuple((i * 0.81, 50 * math.cos(i / 17), 13, 6) for i in range(71))
+        for edited in (points[:213], points + replacement, points[:150] + points[214:],
+                       points[:173] + replacement[:64] + points[173:],
+                       points[:155] + replacement + points[232:],
+                       points[:120] + replacement[:14] + points[134:]):
+            with self.subTest(points=len(edited)):
+                prefix, suffix = shared_route_ends(points, edited)
+                current = Polyline(edited)
+                current.preserve_sections(previous, prefix, suffix)
+                self.assertEqual(current.sections, Polyline(edited).sections)
+                self.assertIs(current.sections[0], previous.sections[0])
+
+    def test_shifted_preview_backdrop_preserves_full_resolution_and_filter_edges(self):
+        source = Image.new("RGBA", (640, 520), (58, 92, 84, 220))
+        draw = ImageDraw.Draw(source)
+        for x in range(13, 640, 27):
+            draw.line((x, 0, 640 - x, 519), fill=(197, 159, 132, 170), width=3)
+        scene = SimpleNamespace(terrain=(Layer(source, -175.23, 130.35, 2),))
+        size, zoom, origin = (770, 530), 188, (4.25, 11.7)
+        scale = min(size) / (2 * zoom)
+        image = draw_backdrop(size, *origin, 0, zoom, scene, None, True, True)
+        for dx, dy in ((35, -21), (-87, 47), (61, 26)):
+            center = origin[0] + dx / scale, origin[1] - dy / scale
+            moved = shift_preview_backdrop(image, origin, center, zoom, scene, None)
+            expected = draw_backdrop(size, *center, 0, zoom, scene, None, True, True)
+            self.assertIsNotNone(moved)
+            self.assertLessEqual(max(high for _, high in ImageChops.difference(moved, expected).getextrema()), 2)
+            origin, image = center, moved
+        self.assertIsNone(shift_preview_backdrop(image, origin, (origin[0] + 0.5 / scale, origin[1]), zoom, scene, None))
+
+
+    def test_large_opaque_atlas_crop_preserves_the_hud_raster_and_map_edging(self):
+        atlas = Image.new("RGBA", (840, 900))
+        draw = ImageDraw.Draw(atlas)
+        draw.rectangle((50, 50, 789, 849), fill=(35, 65, 80, 255))
+        for x in range(80, 721, 37):
+            draw.line((x, 70, x + 20, 820), fill=(175, 140, 95, 255), width=3)
+        scene = SimpleNamespace(driving_layer=Layer(atlas, -420, 450, 1))
+        for x, y in ((28.13, -75.6), (-356.75, 18)):
+            args = ((321, 285), x, y, 0, 85, scene, None, False, True)
+            with patch.object(Layer, "resize_opaque", return_value=None):
+                expected = draw_backdrop(*args)
+            self.assertEqual(draw_backdrop(*args).tobytes(), expected.tobytes())
 
     def test_batched_trail_and_guidance_match_the_individual_strokes(self):
         trail = ((-100, -35, True), (10, 25, False), (20, -11, False), (30, 19, True), (8, 55, False))
@@ -279,6 +1051,8 @@ class OverlayTests(unittest.TestCase):
         overlay = Overlay.__new__(Overlay)
         overlay.scene, overlay.worker = scene, Mock()
         overlay.level_job = overlay.graph_job = overlay.road_job = overlay.map_preview = None
+        overlay.road_prefetch = None
+        overlay.road_layout, overlay.road_density_until = None, 0.0
         overlay.camera_available = False
         overlay.next_road_request = 0
         overlay.keys = SimpleNamespace(visible=True)
@@ -293,6 +1067,53 @@ class OverlayTests(unittest.TestCase):
         overlay.roads = None
         overlay.update_assets(2.0, 3.0, 160, 160)
         self.assertIsNotNone(overlay.worker.submit.call_args.kwargs["grid_spacing"])
+        self.assertFalse(overlay.worker.submit.call_args.kwargs["reuse_density"])
+        for now, width, reuses_density in ((2.1, 164, True), (2.9, 164, True), (3.2, 164, False)):
+            overlay.road_job = None
+            overlay.update_assets(now, 3.0, width, 160)
+            self.assertIs(overlay.worker.submit.call_args.kwargs["reuse_density"], reuses_density)
+
+    def test_rotated_driving_view_reuses_detail_only_when_all_filter_samples_fit(self):
+        size, zoom, density = (320, 240), 60, 3
+        scale = 2
+        image = Image.new("RGB", (720, 720), (44, 61, 67))
+        lines = ImageDraw.Draw(image)
+        for y in range(20, 720, 13):
+            lines.line((0, y, 719, y + 180), fill=(161, y % 255, 184), width=3)
+        reference = RoadRaster(Layer(image, -120, 120, density), 0, 0, scale, 120, 30,
+                               grid_spacing=grid_spacing_for(zoom))
+        crop = image.crop((100, 100, 620, 620))
+        half = crop.width / (2 * density)
+        roads = replace(reference, layer=Layer(crop, -half, half, density), draw_radius=half)
+
+        for x, y, angle in ((0, 0, 0), (-1.5, -4, 0.07), (1.5, 4, -0.07), (0, 0, math.pi / 2)):
+            with self.subTest(x=x, y=y, angle=angle):
+                self.assertFalse(roads.contains(x, y, 100))
+                self.assertTrue(roads.covers_rotated_frame(size, x, y, scale, angle))
+                expected = draw_backdrop(size, x, y, angle, zoom, None, reference, False, True).tobytes()
+                with patch("render.paint_grid") as grid:
+                    shown = draw_backdrop(size, x, y, angle, zoom, None, roads, False, True)
+                    grid.assert_not_called()
+                self.assertEqual(shown.tobytes(), expected)
+        for x, y, angle in ((6.5, 0, 0), (0, 27, 0.07), (0, 0, 0.4)):
+            with self.subTest(x=x, y=y, angle=angle):
+                self.assertFalse(roads.covers_rotated_frame(size, x, y, scale, angle))
+                with patch("render.paint_grid") as grid:
+                    draw_backdrop(size, x, y, angle, zoom, None, roads, False, True)
+                    grid.assert_called_once()
+
+    def test_urgent_region_restores_background_priority_even_when_the_job_fails(self):
+        scene = MapLayers(LevelData("Fixture", [], [], []))
+        with patch("windows.set_worker_background") as priority, patch.object(scene, "driving_roads") as raster:
+            self.assertIs(scene.roads(0, 0, 2, 60, grid_spacing=10), raster.return_value)
+            priority.assert_not_called()
+            self.assertIs(scene.roads(0, 0, 2, 60, grid_spacing=10, urgent=True), raster.return_value)
+            self.assertEqual(priority.call_args_list, [call(False), call(True)])
+            priority.reset_mock()
+            raster.side_effect = MemoryError("Fixture allocation failed")
+            with self.assertRaises(MemoryError):
+                scene.roads(0, 0, 2, 60, grid_spacing=10, urgent=True)
+            self.assertEqual(priority.call_args_list, [call(False), call(True)])
 
     def test_detailed_driving_tile_draws_thin_roads_at_native_resolution_and_avoids_repainting_grid(self):
         size, zoom = (922, 802), 66
@@ -323,6 +1144,524 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(roads.layer.image.crop((dx, 0, side, side)).tobytes(),
                          after.layer.image.crop((0, 0, side - dx, side)).tobytes())
 
+    def test_dense_route_reuses_prepared_strokes_without_exceeding_its_cache_budget(self):
+        line = tuple((float(x), 0, 0, 7) for x in range(200))
+        plan = Plan([], [], 199, line)
+        starts = range(0, 72, 6)
+        with patch("drift.DRIVING_STROKE_CACHE_POINTS", 96):
+            prepared = [plan.driving_stroke(start, start + 7, 2) for start in starts]
+            for start, stroke in zip(starts, prepared):
+                self.assertIs(plan.driving_stroke(start, start + 7, 2), stroke)
+            for start in range(72, 144, 6):
+                plan.driving_stroke(start, start + 7, 2)
+
+            _, cached = plan.driving_strokes
+            self.assertNotIn((0, 7, 2), cached)
+            self.assertLessEqual(sum(len(stroke.points) for stroke in cached.values()), 96)
+            self.assertEqual(len(plan.driving_stroke(0, 150, 2).points), 150)
+            self.assertNotIn((0, 150, 2), cached)
+
+    def test_driving_tiles_reuse_exact_pixels_after_a_zoom_round_trip(self):
+        level = LevelData("Fixture", [([(-500, 20, 0, 4), (500, 20, 0, 4)], 1)], [], [])
+        scene = MapLayers(level)
+        first = scene.driving_roads(20, 10, 2, 120, 20)
+        scene.driving_roads(24, 13, 2.7, 120 / 1.35, 10)
+        with patch.object(scene, "paint_driving_tile", wraps=scene.paint_driving_tile) as paint:
+            reused = scene.driving_roads(20, 10, 2, 120, 20)
+            paint.assert_not_called()
+            scene.driving_roads(20, 10, 2, 120, 10)
+            self.assertGreater(paint.call_count, 0)
+        self.assertEqual(first.layer.image.tobytes(), reused.layer.image.tobytes())
+        for scale in range(3, 7):
+            scene.driving_roads(20, 10, scale, 240 / scale, 10)
+        self.assertLessEqual(len(scene.driving_tiles), scene.TILE_COUNT)
+        rebuilt = scene.driving_roads(20, 10, 2, 120, 20)
+        self.assertEqual(first.layer.image.tobytes(), rebuilt.layer.image.tobytes())
+
+    def test_driving_prefetch_reuses_exact_tiles_without_evicting_the_active_region(self):
+        level = LevelData("Fixture", [([(-200, -25, 0, 8), (100, 40, 2, 12), (300, 50, 5, 7)], 1)], [], [])
+        warm, cold = MapLayers(level), MapLayers(level)
+        original = warm.driving_roads(10, 0, 8, 69, 25)
+        active_keys = set(warm.driving_tiles)
+        for _ in range(6):
+            warm.prepare_next_road_tile(original, 10, 0, 140, 0)
+        prepared = set(warm.prefetched_driving_tiles)
+        self.assertTrue(prepared)
+        self.assertEqual(set(warm.driving_tiles), active_keys)
+        self.assertFalse(active_keys & prepared)
+
+        expected = cold.driving_roads(90, 0, 8, 69, 25)
+        current = warm.driving_roads(90, 0, 8, 69, 25)
+        self.assertTrue(prepared & set(warm.driving_tiles))
+        self.assertEqual(current.layer.image.tobytes(), expected.layer.image.tobytes())
+
+    def test_driving_prefetch_keeps_full_staging_for_the_predicted_region(self):
+        level = LevelData("Fixture", [([(-300, 12, 0, 8), (300, 15, 2, 12)], 1)], [], [])
+        scene = MapLayers(level)
+        roads = scene.driving_roads(10, 0, 8, 69, 25)
+        with patch.object(scene, "PREFETCH_TILE_COUNT", 1):
+            scene.prepare_next_road_tile(roads, 10, 0, 140, 0)
+            forward, = scene.prefetched_driving_tiles
+            with patch.object(scene, "load_driving_tile", wraps=scene.load_driving_tile) as load:
+                for _ in range(6):
+                    scene.prepare_next_road_tile(roads, 10, 0, 140, 0)
+                load.assert_not_called()
+                self.assertEqual(tuple(scene.prefetched_driving_tiles), (forward,))
+
+                scene.prepare_next_road_tile(roads, 10, 0, -140, 0)
+                backward, = scene.prefetched_driving_tiles
+                load.assert_called_once()
+                self.assertLess(backward[1], forward[1])
+
+    def test_overlapping_driving_regions_preserve_pixels_and_scene_scope(self):
+        roads = [([(-450, -120, 0, 8), (65, 38, 1, 14), (500, -130, 0, 8)], 1.0)]
+        level = LevelData("Map", roads, [], [])
+        scene = MapLayers(level)
+        control = MapLayers(level)
+        previous = None
+        for x, y, scale in ((-30, 20, 2.1), (6, 60, 2.1), (-43, 29, 2.1), (-43, 29, 2.1),
+                            (48, -25, 2.1), (45, -27, 3.2), (700, 700, 3.2)):
+            with self.subTest(x=x, y=y, scale=scale):
+                expected = control.driving_roads(x, y, scale, 128, 25)
+                actual = scene.driving_roads(x, y, scale, 128, 25, previous=previous)
+                self.assertEqual(actual.layer.image.tobytes(), expected.layer.image.tobytes())
+                self.assertEqual((actual.layer.left, actual.layer.top, actual.layer.pixels_per_metre),
+                                 (expected.layer.left, expected.layer.top, expected.layer.pixels_per_metre))
+                previous = actual
+
+        original = scene.driving_roads(6, 60, 2.1, 128, 25)
+        repeated = scene.driving_roads(6, 60, 2.1, 128, 25, previous=original)
+        self.assertIs(repeated.layer.image, original.layer.image)
+        foreign = MapLayers(LevelData("Another map", [], [], []))
+        overlap = foreign.driving_roads(6, 60, 2.1, 128, 25, previous=original)
+        expected = foreign.driving_roads(6, 60, 2.1, 128, 25)
+        self.assertEqual(overlap.layer.image.tobytes(), expected.layer.image.tobytes())
+        self.assertNotEqual(overlap.layer.image.tobytes(), original.layer.image.tobytes())
+
+    def test_driving_tile_revisit_recovers_an_evicted_tile_without_repainting(self):
+        if xpress_api("Compress") is None or xpress_api("Decompress") is None:
+            self.skipTest("Windows lossless compression is unavailable")
+        roads = [([(188, -180, 0, 8), (318, -304, 0, 8)], 1.0)]
+        scene = MapLayers(LevelData("Fixture", roads, [], []))
+        scene.TILE_COUNT = 1
+        with patch.object(scene, "paint_driving_tile", wraps=scene.paint_driving_tile) as paint:
+            first = scene.driving_roads(256, -256, 1, 20, 25)
+            first_key, = scene.driving_tiles
+            scene.driving_roads(896, -256, 1, 20, 25)
+            self.assertNotIn(first_key, scene.driving_tiles)
+            self.assertIn(first_key, scene.retired_driving_tiles)
+            self.assertNotIn(first_key, scene.compressed_tiles)
+            scene.compress_retired_driving_tile()
+            self.assertIn(first_key, scene.compressed_tiles)
+            returned = scene.driving_roads(256, -256, 1, 20, 25)
+            self.assertEqual(paint.call_count, 2)
+        self.assertEqual(first.layer.image.tobytes(), returned.layer.image.tobytes())
+        self.assertLessEqual(scene.compressed_tile_bytes, scene.COMPRESSED_TILE_BUDGET)
+
+    def test_idle_save_reuses_retired_bytes_after_the_raw_queue_drops_the_tile(self):
+        if xpress_api("Compress") is None or xpress_api("Decompress") is None:
+            self.skipTest("Windows lossless compression is unavailable")
+        with TemporaryDirectory() as directory:
+            roads = [([(188, -180, 0, 8), (318, -304, 0, 8)], 1.0)]
+            path = Path(directory) / "fixture.json.gz"
+            data = LevelData("Fixture", roads, [], [], cache_entry=(path, "fixture"))
+            data.save_cache(identify_raster=True)
+            scene = MapLayers(data)
+            scene.TILE_COUNT = 1
+            scene.pending_driving_tiles = deque(maxlen=1)
+            first = scene.driving_roads(256, -256, 1, 20, 25)
+            first_key, = scene.driving_tiles
+            first_path, first_tile = scene.pending_driving_tiles[0]
+            scene.driving_roads(896, -256, 1, 20, 25)
+            second_path, second_tile = scene.pending_driving_tiles[0]
+            self.assertNotEqual(second_path, first_path)
+            scene.compress_retired_driving_tile()
+            self.assertEqual(scene.pending_compressed_driving_tiles[first_key], first_path)
+            self.assertFalse(first_path.with_suffix(".tile").exists())
+            with patch("map_cache.xpress_buffer", wraps=xpress_buffer) as encode:
+                scene.save_prepared_driving_tiles()
+                self.assertEqual(encode.call_count, 1)
+            self.assertFalse(scene.pending_compressed_driving_tiles)
+            self.assertFalse(scene.pending_driving_tiles)
+            self.assertFalse(first_path.with_suffix(".tile").exists())
+            self.assertFalse(second_path.with_suffix(".tile").exists())
+            with read_driving_tile_pack(path) as pack:
+                self.assertEqual(read_driving_tile(first_path, first_tile.size, archive=pack).tobytes(),
+                                 first_tile.tobytes())
+                self.assertEqual(read_driving_tile(second_path, second_tile.size, archive=pack).tobytes(),
+                                 second_tile.tobytes())
+            reopened = MapLayers(data)
+            with patch.object(reopened, "paint_driving_tile", side_effect=AssertionError("retired tile repainted")):
+                cached = reopened.driving_roads(256, -256, 1, 20, 25)
+            self.assertEqual(cached.layer.image.tobytes(), first.layer.image.tobytes())
+            driving_tile_pack_path(path).write_bytes(b"broken index")
+            self.assertIsNone(read_driving_tile_pack(path))
+            recovered = MapLayers(data).driving_roads(256, -256, 1, 20, 25)
+            self.assertEqual(recovered.layer.image.tobytes(), first.layer.image.tobytes())
+
+    def test_short_driving_session_persists_active_tiles_without_retiring_them(self):
+        if xpress_api("Compress") is None or xpress_api("Decompress") is None:
+            self.skipTest("Windows lossless compression is unavailable")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.json.gz"
+            roads = [([(188, -180, 0, 8), (318, -304, 0, 8)], 1.0)]
+            data = LevelData("Fixture", roads, [], [], cache_entry=(path, "fixture"))
+            data.save_cache(identify_raster=True)
+            scene = MapLayers(data)
+            painted = scene.driving_roads(256, -256, 1, 20, 25)
+            self.assertIsNone(scene.driving_tile_archive)
+            self.assertFalse(scene.pending_compressed_driving_tiles)
+            staged, _ = scene.pending_driving_tiles[0]
+            scene.save_prepared_driving_tiles()
+            self.assertFalse(staged.with_suffix(".tile").exists())
+            self.assertIn(staged.with_suffix(".tile").name, scene.driving_tile_archive.namelist())
+            reopened = MapLayers(data)
+            with patch.object(reopened, "paint_driving_tile", side_effect=AssertionError("active tile repainted")):
+                cached = reopened.driving_roads(256, -256, 1, 20, 25)
+            self.assertEqual(painted.layer.image.tobytes(), cached.layer.image.tobytes())
+
+    def test_failed_pack_write_reuses_the_prepared_payload_for_an_individual_file(self):
+        if xpress_api("Compress") is None or xpress_api("Decompress") is None:
+            self.skipTest("Windows lossless compression is unavailable")
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.json.gz"
+            roads = [([(188, -180, 0, 8), (318, -304, 0, 8)], 1.0)]
+            data = LevelData("Fixture", roads, [], [], cache_entry=(path, "fixture"))
+            data.save_cache(identify_raster=True)
+            scene = MapLayers(data)
+            scene.driving_roads(256, -256, 1, 20, 25)
+            tile_path, tile = scene.pending_driving_tiles[0]
+            with (patch("render.write_driving_tile_pack", return_value=set()),
+                  patch("map_cache.xpress_buffer", wraps=xpress_buffer) as encode):
+                scene.save_prepared_driving_tiles()
+                self.assertEqual(encode.call_count, 1)
+            self.assertTrue(tile_path.with_suffix(".tile").is_file())
+            self.assertEqual(read_driving_tile(tile_path, tile.size).tobytes(), tile.tobytes())
+
+    def test_tile_pack_preserves_previously_saved_entries_within_its_budget(self):
+        if xpress_api("Compress") is None or xpress_api("Decompress") is None:
+            self.skipTest("Windows lossless compression is unavailable")
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            geometry = root / "fixture.json.gz"
+            names = [root / (str(i) * 64 + ".png") for i in (1, 2)]
+            image = Image.new("RGB", (32, 32), "#586987")
+            encoded = xpress_buffer("Compress", image.tobytes(), 128 * 1024)
+            for path in names:
+                self.assertEqual(write_driving_tile_pack(geometry, [(path, image.size, encoded)]), {path})
+            with read_driving_tile_pack(geometry) as pack:
+                for path in names:
+                    self.assertEqual(read_driving_tile(path, image.size, archive=pack).tobytes(), image.tobytes())
+            with patch("map_cache.DRIVING_TILE_PACK_MEMBERS", 1):
+                all_tiles = [(path, image.size, encoded) for path in names]
+                self.assertEqual(write_driving_tile_pack(geometry, all_tiles), {names[-1]})
+                with read_driving_tile_pack(geometry) as pack:
+                    self.assertEqual(pack.namelist(), [names[-1].with_suffix(".tile").name])
+
+    def test_pending_disk_metadata_does_not_outlive_the_compressed_budget(self):
+        scene = MapLayers(LevelData("Fixture", [], [], []))
+        scene.COMPRESSED_TILE_BUDGET = 1
+        image = Image.new("RGB", (scene.TILE_SIDE, scene.TILE_SIDE), "#586987")
+        image.driving_tile_path = Path("unused.png")
+        with patch("render.xpress_api", return_value=True), patch("render.xpress_buffer", return_value=b"encoded"):
+            scene.hold_driving_tile("recent", image)
+            scene.compress_retired_driving_tile()
+        self.assertFalse(scene.compressed_tiles)
+        self.assertFalse(scene.pending_compressed_driving_tiles)
+        self.assertEqual(scene.compressed_tile_bytes, 0)
+
+    def test_retired_road_tile_can_be_restored_while_compression_runs(self):
+        scene = MapLayers(LevelData("Fixture", [], [], []))
+        tile = Image.new("RGB", (scene.TILE_SIDE, scene.TILE_SIDE), "#586987")
+        began, resume = Event(), Event()
+
+        def encode(_operation, _pixels, _capacity):
+            began.set()
+            if not resume.wait(3):
+                raise RuntimeError("Tile test never resumed")
+            return b"fake compressed bytes"
+
+        with patch("render.xpress_api", return_value=True), patch("render.xpress_buffer", side_effect=encode):
+            scene.hold_driving_tile("recent", tile)
+            worker = Thread(target=scene.compress_retired_driving_tile)
+            worker.start()
+            try:
+                self.assertTrue(began.wait(3))
+                restored = scene.recover_driving_tile("recent", scene.TILE_SIDE)
+                self.assertIs(restored, tile)
+            finally:
+                resume.set()
+                worker.join(3)
+            self.assertFalse(worker.is_alive())
+            self.assertNotIn("recent", scene.compressed_tiles)
+            self.assertEqual(scene.compressed_tile_bytes, 0)
+            for key in range(20):
+                scene.hold_driving_tile(key, tile)
+            self.assertEqual(list(scene.retired_driving_tiles), list(range(20 - scene.RETIRED_TILE_COUNT, 20)))
+
+    def test_packed_road_colors_match_public_pillow_drawing(self):
+        roads = [
+            ([(-50, -10, 0, 8), (30, -18, 0, 8), (80, -80, 0, 10)], 1.0),
+            ([(30, 10, 17, 6), (30, -110, 17, 6)], 0.4),
+            ([(-20, -65, 0, 3), (150, -65, 0, 3)], 0.1),
+        ]
+        scene = MapLayers(LevelData("Crossing roads", roads, [], []))
+        public_draw = ImageDraw.Draw
+
+        def without_packed_colors(image):
+            draw = public_draw(image)
+            return SimpleNamespace(line=draw.line, polygon=draw.polygon)
+
+        for mode, origin in (("RGB", (0, 0)), ("RGBA", None)):
+            with self.subTest(mode=mode):
+                accelerated = Image.new(mode, (210, 230))
+                reference = accelerated.copy()
+                args = range(len(scene.segments)), 0, 0, 2.5, 2, 3
+                scene.paint_roads(accelerated, *args, sample_origin=origin)
+                with patch("render.ImageDraw.Draw", side_effect=without_packed_colors):
+                    scene.paint_roads(reference, *args, sample_origin=origin)
+                self.assertEqual(accelerated.tobytes(), reference.tobytes())
+
+    def test_smooth_preview_overview_reuses_its_own_cache_and_preserves_driving_pixels(self):
+        with TemporaryDirectory() as directory:
+            geometry = Path(directory) / "fixture.json.gz"
+            roads = [([(-70, -20, 0, 5), (200, 90, 0, 6), (480, -60, 0, 7)], 1.0)]
+            data = LevelData("Overview fixture", roads, [], [], cache_entry=(geometry, "fixture"))
+            data.save_cache(identify_raster=True)
+            scene = MapLayers(data)
+            scene.prepare_driving()
+            driving = scene.driving_layer
+            driving_pixels = driving.image.tobytes()
+            cancelled = Event()
+            smooth = scene.smooth_overview(cancelled)
+            self.assertIs(scene.driving_layer, driving)
+            self.assertEqual(scene.driving_layer.image.tobytes(), driving_pixels)
+            self.assertNotEqual(smooth.image.tobytes(), driving_pixels)
+            reopened = MapLayers(data)
+            with patch.object(reopened, "paint_sampled_roads", side_effect=AssertionError("overview repainted")):
+                cached = reopened.smooth_overview(cancelled)
+            self.assertEqual(cached.image.tobytes(), smooth.image.tobytes())
+            self.assertEqual(cached.coverage, smooth.coverage)
+            with patch.object(reopened, "paint_roads", side_effect=AssertionError("overview repainted")):
+                reopened.prepare_driving()
+            self.assertTrue(reopened.driving_overview_smooth)
+            self.assertEqual(reopened.driving_layer.image.tobytes(), smooth.image.tobytes())
+            self.assertEqual(reopened.driving_layer.coverage, smooth.coverage)
+            with patch("render.read_raster", side_effect=AssertionError("overview reloaded")):
+                self.assertIs(reopened.smooth_overview(cancelled), reopened.driving_layer)
+            raster_cache_path(geometry).with_suffix(".preview-aa2-v1.atlas").write_bytes(b"damaged")
+            fallback = MapLayers(data)
+            fallback.prepare_driving()
+            self.assertFalse(fallback.driving_overview_smooth)
+            self.assertEqual(fallback.driving_layer.image.tobytes(), driving_pixels)
+            cancelled.set()
+            self.assertIsNone(reopened.smooth_overview(cancelled))
+
+    def test_preview_does_not_upload_an_already_smoothed_overview_twice(self):
+        scene = MapLayers(LevelData("Preview fixture", [], [], []))
+        scene.driving_layer = Mock()
+        scene.driving_overview_smooth = True
+        scene.segments = [object()]
+        preview = MapPreview.__new__(MapPreview)
+        preview.native = Mock(atlas=None)
+        preview.atlas_scene = None
+        preview.last_input = 0
+        preview.first_presented_at = 0
+        preview.job = None
+        preview.rendered = None, scene
+        preview.view = SimpleNamespace(raster_cache_worker=Mock())
+        first = Future()
+        atlas = scene.driving_layer, b"pixels", False
+        first.set_result(atlas)
+        preview.atlas_job = scene, first, None
+        preview.prepare_atlas(scene, 2)
+        preview.prepare_atlas(scene, 3)
+        preview.native.set_atlas.assert_called_once_with(atlas)
+        preview.view.raster_cache_worker.submit.assert_not_called()
+
+    def test_idle_overview_cancels_in_motion_and_persists_the_finished_layer(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.json.gz"
+            roads = [([(-55, -25, 0, 5), (30, 25, 0, 6), (64, -17, 0, 5)], 1.0)]
+            data = LevelData("Overview fixture", roads, [], [], cache_entry=(path, "fixture"))
+            data.save_cache(identify_raster=True)
+            scene = MapLayers(data)
+            scene.prepare_driving()
+            coarse = scene.driving_layer
+            overlay = Overlay.__new__(Overlay)
+            overlay.overview_job = overlay.overview_idle_since = overlay.overview_failed_scene = None
+            overlay.raster_cache_job = overlay.map_preview = overlay.catalog = None
+            overlay.road_job = overlay.frame_job = None
+            overlay.keys = SimpleNamespace(visible=True)
+            overlay.scene = scene
+            overlay.pose = SimpleNamespace(speed=0.0)
+            overlay.raster_cache_worker = Mock()
+            cancelled_future, finished_future = Future(), Future()
+            overlay.raster_cache_worker.submit.side_effect = (cancelled_future, finished_future)
+            overlay.clear_software_zoom = Mock()
+            overlay.invalidate = Mock()
+
+            overlay.prepare_idle_overview(1)
+            overlay.prepare_idle_overview(2)
+            overlay.raster_cache_worker.submit.assert_not_called()
+            overlay.prepare_idle_overview(3)
+            cancelled_future.set_running_or_notify_cancel()
+            _, stop, _ = overlay.overview_job
+            overlay.pose.speed = 10
+            overlay.prepare_idle_overview(4)
+            self.assertTrue(stop.is_set())
+            cancelled_future.set_result(None)
+            overlay.prepare_idle_overview(5)
+            self.assertIsNone(overlay.raster_cache_job)
+            self.assertIs(scene.driving_layer, coarse)
+            overlay.invalidate.assert_not_called()
+
+            overlay.pose.speed = 0
+            overlay.prepare_idle_overview(6)
+            overlay.prepare_idle_overview(8)
+            method, stop = overlay.raster_cache_worker.submit.call_args.args
+            smooth = method(stop)
+            self.assertIs(scene.driving_layer, coarse)
+            finished_future.set_result(smooth)
+            overlay.prepare_idle_overview(8.1)
+            self.assertIs(scene.driving_layer, smooth)
+            self.assertTrue(scene.driving_overview_smooth)
+            self.assertIsNone(overlay.raster_cache_job)
+            overlay.invalidate.assert_called_once()
+            later = MapLayers(data)
+            with patch.object(later, "paint_road_tiles", side_effect=AssertionError("repainted stored atlas")):
+                later.prepare_driving()
+            self.assertTrue(later.driving_overview_smooth)
+            self.assertEqual(later.driving_layer.image.tobytes(), smooth.image.tobytes())
+
+    def test_hardware_atlas_refresh_keeps_current_texture_until_replacement_is_ready(self):
+        def layer(color):
+            return Layer(Image.new("RGBA", (420, 420), color), -210, 210, 1)
+
+        scene = SimpleNamespace(driving_layer=layer("#334450"), segments=[object()])
+        view = DrivingViewport((180, 160), (0, 0), 1.0, 0)
+        pose = Pose(0, 0, 0, 0, 0)
+        old = prepare_driving_texture(view, scene, None, None, False)
+        self.assertEqual(old.overview, id(scene.driving_layer))
+        hardware = HardwareDrivingMap.__new__(HardwareDrivingMap)
+        hardware.target = Mock()
+        hardware.scope = "same map"
+        hardware.region = old
+        hardware.job = hardware.resume_region = None
+        hardware.visible, hardware.copy_backdrop = True, True
+        hardware.requested = (hardware.scope, old.overview, 0, 0)
+        hardware.last_draw = view, 0, 0, None
+        hardware.draw = Mock()
+        hardware.worker = Mock()
+        hardware.worker.submit.return_value = future = Future()
+        hardware.upload = Mock(side_effect=lambda scope, size, region: setattr(hardware, "region", region))
+        scene.driving_layer = layer("#516778")
+
+        self.assertTrue(hardware._present(hardware.scope, view, pose, scene, None, (), None, False))
+        self.assertIs(hardware.region, old)
+        hardware.upload.assert_not_called()
+        function, *arguments = hardware.worker.submit.call_args.args
+        new = function(*arguments)
+        self.assertEqual(new.overview, id(scene.driving_layer))
+        self.assertEqual(new.size, old.size)
+        self.assertNotEqual(new.backdrop, old.backdrop)
+        future.set_result(new)
+        self.assertTrue(hardware._present(hardware.scope, view, pose, scene, None, (), None, False))
+        hardware.upload.assert_called_once_with(hardware.scope, view.size, new)
+        hardware.worker.submit.assert_called_once()
+
+    def test_capped_preview_filters_roads_without_moving_the_selected_route(self):
+        points = [(-520, -420, 0, 5), (0, -30, 0, 5), (510, 490, 0, 5)]
+        scene = MapLayers(LevelData("Preview fixture", [(points, 1.0)], [], []))
+        plan = road_plan(points, points)
+        cache = PreviewRoadCache()
+        size, zoom, center = (1728, 906), 900, (0, 0)
+        scale = min(size) / (2 * zoom)
+        radius = math.hypot(*size) / (2 * scale)
+
+        roads = cache.roads(scene, center, scale, radius)
+        self.assertEqual(roads.layer.image.size, (2048, 2048))
+        samples = roads.layer.image.getchannel("a").histogram()
+        self.assertGreater(sum(samples[1:255]), 0)
+        self.assertIs(cache.roads(scene, (5, 5), scale, radius), roads)
+        outside = cache.roads(scene, (30000, 30000), scale, radius)
+        self.assertIsNone(outside.layer.image.getbbox())
+
+        filtered = draw_preview(draw_map, size, scene, plan, True, center, zoom, road_cache=cache)
+        route_only = draw_map(size, None, 0, zoom, scene, None, (), center=center, route=plan, saved_route=True,
+                              map_preview=True, opaque=True)
+        purple = bytes(ImageColor.getrgb(SAVED_COLOR))
+
+        def route_pixels(image):
+            raw = image.tobytes()
+            return [offset for offset in range(0, len(raw), 3) if raw[offset:offset + 3] == purple]
+
+        filtered_route = route_pixels(filtered)
+        self.assertTrue(filtered_route)
+        self.assertEqual(filtered_route, route_pixels(route_only))
+
+    def test_resize_reuses_saved_tiles_at_nearby_scales_with_same_strokes(self):
+        with TemporaryDirectory() as directory:
+            geometry = Path(directory) / "fixture.json.gz"
+            level = LevelData("Fixture", [([(-650, 20, 0, 4), (650, 20, 0, 4)], 1)], [], [],
+                              cache_entry=(geometry, "fixture"))
+            level.save_cache(identify_raster=True)
+            scene = MapLayers(level)
+            first = scene.driving_roads(-130, 90, 2.285, 230, 25, reuse_density=True)
+            self.assertTrue(first.contains(-130, 90, 230))
+            while scene.pending_driving_tiles:
+                scene.save_prepared_driving_tiles()
+            reopened = MapLayers(level)
+            with patch.object(reopened, "paint_driving_tile", wraps=reopened.paint_driving_tile) as paint:
+                resized = reopened.driving_roads(-130, 90, 2.30, 228, 25, reuse_density=True)
+                paint.assert_not_called()
+                self.assertEqual(first.layer.pixels_per_metre, resized.layer.pixels_per_metre)
+                self.assertTrue(resized.contains(-130, 90, 228))
+                reopened.driving_roads(-130, 90, 2.30, 228, 50, reuse_density=True)
+                self.assertGreater(paint.call_count, 0)
+
+    def test_driving_tiles_are_reused_across_sessions_and_rebuilt_when_stale(self):
+        with TemporaryDirectory() as folder:
+            geometry = Path(folder) / "roads.json.gz"
+            roads = [([(-500, 15, 0, 4), (500, 30, 0, 4)], 1)]
+            level = LevelData("Fixture", roads, [], [], cache_entry=(geometry, "v1"), raster_digest=b"a" * 32)
+            scene = MapLayers(level)
+            original = scene.driving_roads(20, 10, 2, 120, 20).layer.image.tobytes()
+            original_tile_count = len(scene.driving_tiles)
+            tiles = Path(folder) / "rendered-tiles"
+            self.assertFalse(tiles.is_dir())
+            while scene.pending_driving_tiles:
+                scene.save_prepared_driving_tiles()
+            cached = list(tiles.iterdir())
+            self.assertTrue(cached)
+
+            reopened = MapLayers(level)
+            with patch.object(reopened, "paint_driving_tile", wraps=reopened.paint_driving_tile) as paint:
+                result = reopened.driving_roads(20, 10, 2, 120, 20)
+                paint.assert_not_called()
+                self.assertEqual(result.layer.image.tobytes(), original)
+                reopened.driving_roads(20, 10, 2, 120, 10)
+                self.assertGreater(paint.call_count, 0)
+
+            pack_path = driving_tile_pack_path(geometry)
+            damaged = pack_path if pack_path in cached else cached[0]
+            missing_tiles = 1
+            if damaged == pack_path:
+                with read_driving_tile_pack(geometry) as pack:
+                    missing_tiles = len(pack.namelist())
+            damaged.write_bytes(b"damaged cache file")
+            reopened = MapLayers(level)
+            with patch.object(reopened, "paint_driving_tile", wraps=reopened.paint_driving_tile) as paint:
+                result = reopened.driving_roads(20, 10, 2, 120, 20)
+                self.assertEqual(paint.call_count, missing_tiles)
+                self.assertEqual(result.layer.image.tobytes(), original)
+
+            updated = LevelData("Fixture", roads, [], [], cache_entry=(geometry, "v2"), raster_digest=b"b" * 32)
+            changed = MapLayers(updated)
+            with patch.object(changed, "paint_driving_tile", wraps=changed.paint_driving_tile) as paint:
+                changed.driving_roads(20, 10, 2, 120, 20)
+                self.assertEqual(paint.call_count, original_tile_count)
+
     def test_map_cache_reads_in_chunks_and_rejects_oversized_data(self):
         obj = {"name": "Fixture", "roads": [[[], 1]], "points": [], "terrain": [], "runtime_roads": False}
         payload = json.dumps({"signature": "fixture", "data": obj}).encode()
@@ -334,6 +1673,64 @@ class OverlayTests(unittest.TestCase):
             source.read1.side_effect = BytesIO(payload).read
             with patch("map_cache.MAX_BYTES", len(payload) - 1):
                 self.assertIsNone(read_cache(Path("unused"), "fixture"))
+
+    def test_driving_raster_is_written_only_while_idle(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.raster_cache_after = 1.5
+        overlay.raster_cache_job = None
+        overlay.raster_cache_worker = Mock()
+        overlay.map_preview = overlay.catalog = overlay.road_job = None
+        overlay.scene = Mock()
+        overlay.scene.pending_driving_tiles = []
+        overlay.scene.pending_compressed_driving_tiles = {}
+        overlay.scene.retired_driving_tiles = []
+        overlay.frame_job = Mock()
+        overlay.pose = SimpleNamespace(speed=10)
+
+        overlay.save_idle_map_raster(2)
+        overlay.frame_job = None
+        overlay.save_idle_map_raster(2)
+        overlay.pose.speed = 0
+        overlay.map_preview = Mock()
+        overlay.save_idle_map_raster(2)
+        overlay.raster_cache_worker.submit.assert_not_called()
+
+        overlay.map_preview = None
+        overlay.save_idle_map_raster(2)
+        overlay.save_idle_map_raster(3)
+        overlay.raster_cache_worker.submit.assert_called_once_with(overlay.scene.save_prepared_driving)
+
+        overlay.raster_cache_job = None
+        overlay.scene.pending_driving_tiles = [object()]
+        overlay.raster_cache_worker.reset_mock()
+        overlay.pose.speed = 5
+        overlay.save_idle_map_raster(4)
+        overlay.raster_cache_worker.submit.assert_not_called()
+        overlay.pose.speed = 0
+        overlay.save_idle_map_raster(5)
+        overlay.raster_cache_worker.submit.assert_called_once_with(overlay.scene.save_prepared_driving_tiles)
+
+        overlay.raster_cache_job = None
+        overlay.raster_cache_worker.reset_mock()
+        overlay.scene.retired_driving_tiles = [object()]
+        overlay.pose.speed = 5
+        overlay.road_job = Mock()
+        overlay.save_idle_map_raster(6)
+        overlay.raster_cache_worker.submit.assert_not_called()
+        overlay.road_job = None
+        overlay.save_idle_map_raster(6)
+        overlay.raster_cache_worker.submit.assert_called_once_with(overlay.scene.compress_retired_driving_tile)
+
+        overlay.raster_cache_job = None
+        overlay.raster_cache_worker.reset_mock()
+        overlay.scene.retired_driving_tiles = []
+        overlay.scene.pending_driving_tiles = []
+        overlay.scene.pending_compressed_driving_tiles = {"evicted": Path("unused.png")}
+        overlay.save_idle_map_raster(7)
+        overlay.raster_cache_worker.submit.assert_not_called()
+        overlay.pose.speed = 0
+        overlay.save_idle_map_raster(8)
+        overlay.raster_cache_worker.submit.assert_called_once_with(overlay.scene.save_prepared_driving_tiles)
 
     def test_startup_automatically_stages_app_updates_and_only_prompts_for_setup(self):
         build = AppBuild("a" * 64, 10)
@@ -817,12 +2214,43 @@ class OverlayTests(unittest.TestCase):
         finally:
             receiver.close()
 
+    def test_level_log_poll_publishes_only_completed_state(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.args = SimpleNamespace(camera_port=None)
+        overlay.camera = SimpleNamespace(port=29292)
+        overlay.keys = SimpleNamespace(game_active=True)
+        overlay.drift = SimpleNamespace(allowed=False)
+        overlay.log = LevelLog(Path("fixture.log"))
+        overlay.log_worker = Mock()
+        overlay.wake_tick = Mock()
+        overlay.log_job = None
+        overlay.last_log = 0.0
+        pending = Future()
+        overlay.log_worker.submit.return_value = pending
+
+        overlay.refresh_log(0.2)
+        snapshot = overlay.log_worker.submit.call_args.args[1]
+        self.assertIsNot(snapshot, overlay.log)
+        snapshot.level, snapshot.beammp, snapshot.camera_port = "fixture", True, 29294
+        overlay.refresh_log(0.4)
+        self.assertEqual(overlay.log_worker.submit.call_count, 1)
+        overlay.wake_tick.assert_not_called()
+        self.assertEqual((overlay.log.level, overlay.log.beammp, overlay.camera.port), ("", False, 29292))
+
+        pending.set_result(snapshot)
+        overlay.log_worker.submit.return_value = Future()
+        overlay.refresh_log(0.41)
+        self.assertEqual((overlay.log.level, overlay.log.beammp, overlay.camera.port), ("fixture", True, 29294))
+        self.assertEqual(overlay.log_worker.submit.call_count, 2)
+        overlay.wake_tick.assert_called_once_with()
+
     def test_live_single_player_menu_state_overrides_an_outdated_log(self):
         overlay = Overlay.__new__(Overlay)
         overlay.args = SimpleNamespace(demo=False, camera_port=None)
         overlay.camera = Mock(port=29292)
         overlay.log = SimpleNamespace(level="fixture", beammp=False, menu_open=True, ui_route="pause", identity=1,
                                       camera_port=29292, read=Mock())
+        overlay.refresh_log = Mock()
         overlay.keys = Mock(game_active=True)
         overlay.drift = SimpleNamespace(allowed=True)
         overlay.menu_worker = Mock()
@@ -910,9 +2338,21 @@ class OverlayTests(unittest.TestCase):
             floats = [11, 12, 13, 3, 4, 12] + [0] * 15
             floats[14] = math.pi / 2
             sender.sendto(MOTION_PACKET.pack(b"BNG1", *floats), address)
+            floats[0] = 14
+            sender.sendto(MOTION_PACKET.pack(b"BNG1", *floats), address)
             sender.sendto(b"other protocol", address)
-            pose = receiver.latest()
-            self.assertEqual((pose.x, pose.y, pose.z, pose.speed), (11, 12, 13, 13))
+            deadline = monotonic() + 1
+            sample = None
+            while monotonic() < deadline:
+                sample = receiver.latest()
+                if sample is not None and sample.pose.x == 14:
+                    break
+                sleep(0.002)
+            self.assertIsNotNone(sample)
+            pose = sample.pose
+            self.assertEqual((pose.x, pose.y, pose.z, pose.speed), (14, 12, 13, 13))
+            self.assertLessEqual(sample.received_at, perf_counter())
+            self.assertIsNone(receiver.latest())
             self.assertAlmostEqual(pose.heading, -math.pi / 2)
             floats[14] = 0
             self.assertAlmostEqual(decode_motion(MOTION_PACKET.pack(b"BNG1", *floats)).heading, math.pi)
@@ -920,6 +2360,10 @@ class OverlayTests(unittest.TestCase):
             self.assertAlmostEqual(decode_motion(MOTION_PACKET.pack(b"BNG1", *floats)).heading, 0, places=6)
             floats[0] = float("nan")
             self.assertIsNone(decode_motion(MOTION_PACKET.pack(b"BNG1", *floats)))
+            receiver.close()
+            rebound = MotionReceiver(address[1])
+            self.addCleanup(rebound.close)
+            self.assertIsNone(receiver.latest())
 
     def test_joining_an_unknown_server_map_finds_renamed_zip_and_switches(self):
         with TemporaryDirectory() as directory:
@@ -937,11 +2381,13 @@ class OverlayTests(unittest.TestCase):
                 f.write("20.2|W|GELua.MPCoreNetwork.HandleNetwork| Received Map! /levels/server_map_unknown/info.json\n")
                 f.write("20.3|I|GELua.levelLoading| Level loading: '/levels/server_map_unknown/info.json'...\n")
             self.assertEqual(log.read(), "")
+            self.assertEqual(log.loading_level, "server_map_unknown")
             with log_path.open("a", encoding="utf-8") as f:
                 f.write("22|I|GELua.levelLoading| Level loaded: /levels/server_map_unknown/main.level.json\n")
                 f.write("23|I|GELua.mcp_server.mcp_server| MCP listening on http://127.0.0.1:29293/mcp\n")
             name = log.read()
             self.assertEqual(name, "server_map_unknown")
+            self.assertEqual(log.loading_level, "")
             self.assertEqual(log.camera_port, 29293)
             self.assertTrue(log.beammp)
 
@@ -978,6 +2424,14 @@ class OverlayTests(unittest.TestCase):
                 stream.write("902|I|GELua.fixture| Nickname Set To: A different player\n")
             log.read()
             self.assertEqual(log.beammp_name, "")
+
+    def test_startup_scan_keeps_multibyte_name_across_a_log_chunk_boundary(self):
+        log = ("12|I|GELua.MPCoreNetwork.connectToServer| Connecting to server fixture\n"
+               "13|I|GELua.MPConfig.setNickname| Nickname Set To: Léa\n"
+               "14|I|Fixture| An unrelated log line\n").encode("utf-8")
+        split = log.index("é".encode("utf-8")) + 1
+        with patch("beamng_data.LOG_CHUNK", len(log) - split):
+            self.assertEqual(previous_multiplayer_state(BytesIO(log), len(log)), (True, "Léa"))
 
     def test_overlay_tracks_committed_pause_routes_and_resuming(self):
         with TemporaryDirectory() as directory:
@@ -1058,6 +2512,85 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(load_level(root, root, "fixture", cache).roads[0][0][-1], [150, 500, 0, 8])
             next(cache.glob("*.json.gz")).write_bytes(b"corrupted")
             self.assertEqual(load_level(root, root, "fixture", cache).roads[0][0][-1], [150, 500, 0, 8])
+
+    def test_driving_raster_matches_pixels_and_rebuilds_when_geometry_changes(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "maps" / "fixture.json.gz"
+            roads = [([(0, 0, 0, 8), (80, 40, 0, 8)], 1)]
+            original = LevelData("Fixture", roads, [], [], cache_entry=(path, "fixture"))
+            original.save_cache(identify_raster=True)
+            scene = MapLayers(original)
+            scene.prepare_driving()
+            raster, _ = scene.pending_driving_cache
+            scene.save_prepared_driving()
+            self.assertIsNone(scene.pending_driving_cache)
+
+            expected = scene.driving_layer.image.tobytes()
+            repeat = MapLayers(LevelData(**read_cache(path, "fixture", identify_raster=True),
+                                        cache_entry=original.cache_entry))
+            with patch.object(repeat, "paint_roads", side_effect=AssertionError("Redrew a cached raster")):
+                repeat.prepare_driving()
+            self.assertEqual(repeat.driving_layer.image.tobytes(), expected)
+            self.assertIsNone(repeat.pending_driving_cache)
+
+            changed = LevelData("Fixture", [([(0, 0, 0, 8), (80, 40, 0, 8)], 0.15)], [], [],
+                                cache_entry=original.cache_entry)
+            changed.save_cache(identify_raster=True)
+            updated = MapLayers(changed)
+            updated.prepare_driving()
+            self.assertEqual(updated.driving_layer.image.size, scene.driving_layer.image.size)
+            self.assertNotEqual(updated.driving_layer.image.tobytes(), expected)
+            updated.save_prepared_driving()
+            raster.write_bytes(raster.read_bytes()[:-5])
+
+            recovered = MapLayers(changed)
+            recovered.prepare_driving()
+            self.assertIsNotNone(recovered.pending_driving_cache)
+            self.assertEqual(recovered.driving_layer.image.tobytes(), updated.driving_layer.image.tobytes())
+
+    def test_atlas_reads_existing_deflate_and_checks_windows_encoded_pixels(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.atlas"
+            size = 8, 32
+            pixels = bytes(range(256)) * 4
+            digest = sha256(b"geometry").digest()
+            with patch("map_cache.xpress_api", return_value=None):
+                write_raster(path, digest, pixels)
+            self.assertTrue(path.read_bytes().startswith(RASTER_MAGIC))
+            self.assertEqual(read_raster(path, digest, size), pixels)
+            if xpress_api("Compress") is None:
+                return
+            write_raster(path, digest, pixels)
+            encoded = path.read_bytes()
+            self.assertTrue(encoded.startswith(RASTER_XPRESS_MAGIC))
+            self.assertEqual(read_raster(path, digest, size), pixels)
+            self.assertIsNone(read_raster(path, digest, (size[0] * 2, size[1])))
+            with patch("map_cache.xpress_api", return_value=None):
+                self.assertIsNone(read_raster(path, digest, size))
+            path.write_bytes(encoded[:-1] + bytes([encoded[-1] ^ 1]))
+            self.assertIsNone(read_raster(path, digest, size))
+
+    def test_driving_tile_codecs_keep_exact_pixels_and_fall_back_to_existing_png(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "fixture.png"
+            image = Image.new("RGB", (24, 16), "#436d37")
+            ImageDraw.Draw(image).line((0, 0, 23, 15), fill="#d1bb81", width=2)
+            with patch("map_cache.xpress_api", return_value=None):
+                write_driving_tiles([(path, image)])
+            self.assertTrue(path.read_bytes().startswith(b"\x89PNG"))
+            self.assertEqual(read_driving_tile(path, image.size).tobytes(), image.tobytes())
+            if xpress_api("Compress") is None:
+                return
+            packed = path.with_suffix(".tile")
+            write_driving_tiles([(path, image)])
+            original = packed.read_bytes()
+            self.assertTrue(original.startswith(DRIVING_TILE_XPRESS))
+            self.assertEqual(read_driving_tile(path, image.size).tobytes(), image.tobytes())
+            self.assertIsNone(read_driving_tile(path, (16, 24)))
+            packed.write_bytes(original[:-3])
+            self.assertEqual(read_driving_tile(path, image.size).tobytes(), image.tobytes())
+            path.unlink()
+            self.assertIsNone(read_driving_tile(path, image.size))
 
     def test_routes_survive_a_restart_and_the_drift_guide_is_optional(self):
         with TemporaryDirectory() as directory:
@@ -1218,6 +2751,7 @@ class OverlayTests(unittest.TestCase):
         editor.route_title = Mock()
         editor.start_button, editor.start_visible = Mock(), False
         editor.move_button, editor.move_history = Mock(), []
+        editor.loop_button, editor.undo_button, editor.clear_button = Mock(), Mock(), Mock()
         editor.show_button.cget.return_value = "normal"
         editor.graph_for_scene = lambda: RoadGraph([])
         editor.activate = Mock()
@@ -1819,6 +3353,16 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(padded.size, (1024 + 2 * margin, 640 + 2 * margin))
         self.assertTrue(all(padded.getpixel((x + margin, y + margin)) == route_color for x, y in original))
 
+        cache = PreviewRoadCache()
+        with patch("render.draw_backdrop", wraps=draw_backdrop) as backdrop:
+            first = draw_preview(draw_map, (1024, 640), scene, plan, True, center, radius, road_cache=cache)
+            edited = draw_preview(draw_map, (1024, 640), scene, plan, False, center, radius,
+                                  selected_waypoint=0, road_cache=cache)
+            shown_again = draw_preview(draw_map, (1024, 640), scene, plan, True, center, radius, road_cache=cache)
+            backdrop.assert_called_once()
+        self.assertNotEqual(first.tobytes(), edited.tobytes())
+        self.assertEqual(first.tobytes(), shown_again.tobytes())
+
     def test_preview_road_cache_reuses_nearby_views_and_invalidates_on_map_change(self):
         level = LevelData("First", [([(0, 0, 0, 8), (100, 0, 0, 8)], 1)], [], [])
         first, second = MapLayers(level), MapLayers(level)
@@ -1831,9 +3375,326 @@ class OverlayTests(unittest.TestCase):
         self.assertIsNot(cache.roads(first, (0, 0), 4, 55), starting)
         self.assertIsNot(cache.roads(second, (0, 0), 2, 55), starting)
 
+    def test_cancelled_preview_skips_route_drawing_and_restores_worker_priority(self):
+        cancelled = Event()
+        draw = Mock()
+        cache = Mock()
+        cache.backdrop.side_effect = lambda *_: cancelled.set()
+        with patch("map_preview.set_worker_background") as priority:
+            frame = draw_preview_frame(draw, (400, 240), None, None, True, (0, 0), 120,
+                                       native=True, background=True, road_cache=cache, cancelled=cancelled)
+        self.assertIsNone(frame)
+        cache.backdrop.assert_called_once()
+        draw.assert_not_called()
+        self.assertEqual([entry.args for entry in priority.call_args_list], [(True,), (False,)])
+
+    def test_waypoint_selection_patches_match_full_redraw_with_overlaps_and_edges(self):
+        size, center, zoom, padding = (400, 240), (0, 0), 120, 60
+        points = [(0.65, 0.75, 0), (3.4, 0.25, 0), (265.25, 5.6, 0), (400, 0, 0)]
+        points += [(60 + i * 4, 35, 0) for i in range(46)]
+        plan = road_plan(points, tuple((*point, 8) for point in points))
+        scene = MapLayers(LevelData("Fixture", [([(-130, 2, 0, 8), (160, 6, 0, 8)], 1)], [], []))
+        cache = PreviewRoadCache()
+        image = draw_preview(draw_map, size, scene, plan, False, center, zoom, padding=padding,
+                             road_cache=cache, edit=True)
+        uploaded = image.copy()
+        # Include overlapping markers, a partially clipped marker, outside the texture, and a two-digit label.
+        for index in (0, 1, 2, 3, 49, None):
+            frame = cache.editor_frame
+            for bounds, pixels in frame.select(index):
+                left, top, right, bottom = bounds
+                patch_image = Image.frombytes("RGB", (right - left, bottom - top), pixels, "raw", "BGRX")
+                uploaded.paste(patch_image, (left, top))
+            expected = draw_preview(draw_map, size, scene, plan, False, center, zoom, padding=padding,
+                                    road_cache=cache, selected_waypoint=index)
+            self.assertEqual(uploaded.tobytes(), expected.tobytes(), index)
+            self.assertEqual(image.tobytes(), expected.tobytes(), index)
+
+    def test_editor_route_geometry_patch_preserves_crossings_and_pin_pixels(self):
+        size, center, zoom, padding = (620, 380), (0, 0), 120, 60
+        scene = MapLayers(LevelData("Fixture", [([(-140, 2, 0, 9), (130, 6, 0, 9)], 1)],
+                                    [(8.8, -27.6, "Crossroad"), (-33.5, 23.4, "Junction")], []))
+        line = tuple((84 * math.sin(i / 87), 61 * math.cos(i / 22), 0, 8) for i in range(1201))
+        shifted = tuple((x + 8 * math.sin(i * math.pi / 65), y + 7, z, w)
+                        for i, (x, y, z, w) in enumerate(line[500:566]))
+        edited = line[:500] + shifted + line[566:]
+        inserted = edited[:549] + ((edited[548][0] + 2, edited[548][1] + 1, 0, 8),) + edited[549:]
+        deleted = inserted[:501] + inserted[535:]
+        cache = PreviewRoadCache()
+        first = road_plan(list(line[::50]), line)
+        previous, pixels = draw_preview_frame(draw_map, size, scene, first, False, center, zoom, padding=padding,
+                                              selected_waypoint=10, road_cache=cache, native=True, edit=True)
+        uploaded = Image.frombytes("RGB", previous.size, pixels, "raw", "BGRX")
+        for changed in (edited, inserted, deleted, line):
+            plan = road_plan(list(changed[::50]), changed)
+            image, patch = draw_preview_frame(draw_map, size, scene, plan, False, center, zoom, padding=padding,
+                                              road_cache=cache, native=True, edit=True)
+            self.assertIsInstance(patch, PreviewTexturePatch)
+            self.assertIs(patch.source, previous)
+            for bounds, data in patch.pixels:
+                left, top, right, bottom = bounds
+                uploaded.paste(Image.frombytes("RGB", (right - left, bottom - top), data, "raw", "BGRX"), (left, top))
+            expected = draw_preview(draw_map, size, scene, plan, False, center, zoom, padding=padding,
+                                    road_cache=cache)
+            self.assertEqual(image.tobytes(), expected.tobytes())
+            self.assertEqual(uploaded.tobytes(), expected.tobytes())
+            previous = image
+
+    def test_large_preview_rejects_texture_bytes_from_a_replaced_frame(self):
+        old = Image.new("RGB", (8, 8), "black")
+        current = Image.new("RGB", (8, 8), "white")
+        completed, replacement = Future(), Future()
+        completed.set_result(old.tobytes("raw", "BGRX"))
+        preview = MapPreview.__new__(MapPreview)
+        preview.native = Mock(spec=NativePreview)
+        preview.native.can_present.return_value = False
+        preview.frame = current
+        preview.frame_pixels = None
+        preview.texture_job = old, completed
+        preview.worker = Mock()
+        preview.worker.submit.return_value = replacement
+
+        preview.prepare_native_pixels()
+        self.assertIsNone(preview.frame_pixels)
+        self.assertIs(preview.texture_job[0], current)
+        render, raw, layout = preview.worker.submit.call_args.args
+        replacement.set_result(render(raw, layout))
+
+        preview.prepare_native_pixels()
+        self.assertIsNone(preview.texture_job)
+        self.assertEqual(preview.frame_pixels, current.tobytes("raw", "BGRX"))
+
+    def test_native_preview_reuses_only_the_same_map_route_revision_and_view(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = NativePreview(Mock(), retain_previous=True)
+        surface.target = Mock()
+        surface.target.bitmap.side_effect = (11, 12, 13)
+        saved, near, revised = (Image.new("RGB", (20, 16), color) for color in ("navy", "blue", "red"))
+        scene = object()
+        initial = MapViewport((14, 10), (-400, 8), 160)
+        zoomed = replace(initial, zoom=130)
+        saved_key = initial, scene, 4
+        zoomed_key = zoomed, scene, 4
+        preview = MapPreview.__new__(MapPreview)
+        preview.native, preview.rendered = surface, None
+        preview.recent_frames, preview.zoom_frames = deque(maxlen=1), deque()
+        preview.use_frame(saved_key, saved)
+        surface.update_bitmap(saved, saved.tobytes("raw", "BGRX"))
+        preview.use_frame(zoomed_key, near)
+        surface.update_bitmap(near, near.tobytes("raw", "BGRX"))
+        for different in ((initial, object(), 4), (initial, scene, 5),
+                          (replace(initial, center=(-399, 8)), scene, 4),
+                          (replace(initial, size=(20, 10)), scene, 4)):
+            self.assertFalse(preview.reuse_frame(different))
+            self.assertIs(preview.frame, near)
+        self.assertTrue(preview.reuse_frame(saved_key))
+        self.assertIs(preview.frame, saved)
+        self.assertIsNone(preview.frame_pixels)
+        surface.update_bitmap(saved, None)
+        self.assertEqual(surface.bitmap, 11)
+        self.assertEqual(surface.target.bitmap.call_count, 2)
+        self.assertTrue(surface.can_present(near))
+
+        surface.target.drop.reset_mock()
+        preview.use_frame((initial, scene, 5), revised)
+        surface.update_bitmap(revised, revised.tobytes("raw", "BGRX"))
+        self.assertFalse(surface.can_present(near))
+        surface.target.drop.assert_called_once_with(12)
+        preview.reuse_frame(saved_key)
+        self.assertIs(preview.frame, revised)
+
+    def test_software_preview_refills_the_spare_and_preserves_the_current_texture_on_failure(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = NativePreview(Mock(), software=True, retain_previous=True)
+        surface.target = Mock()
+        surface.target.bitmap.side_effect = (11, 12, 13)
+        first, second, third, fourth = (
+            Image.new("RGB", (6, 4), color) for color in ("navy", "blue", "red", "orange")
+        )
+        for image in (first, second, third):
+            surface.update_bitmap(image, image.tobytes("raw", "BGRX"))
+        self.assertEqual(surface.bitmap, 11)
+        self.assertEqual(surface.previous, (second, 12))
+        self.assertFalse(surface.can_present(first))
+        surface.target.write_bitmap.assert_called_once_with(11, (0, 0, 6, 4), third.tobytes("raw", "BGRX"))
+
+        surface.target.drop.reset_mock()
+        surface.target.write_bitmap.side_effect = OSError("fixture target cannot refill")
+        surface.update_bitmap(fourth, fourth.tobytes("raw", "BGRX"))
+        self.assertIs(surface.source, fourth)
+        self.assertEqual(surface.bitmap, 13)
+        self.assertEqual(surface.previous, (third, 11))
+        self.assertFalse(surface.can_present(second))
+        surface.target.drop.assert_called_once_with(12)
+
+    def test_software_hud_rotation_headroom_recovers_only_after_smooth_presentations(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        surface.target = Mock()
+        surface.visible = True
+        image = Image.new("RGB", (320, 280))
+        view = DrivingViewport((248, 208), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 35, 0)
+
+        with patch("map_preview.perf_counter") as clock:
+            def present(index, instant):
+                clock.return_value = instant
+                surface.present_driving(view, image, b"pixels", (-36 + index / 100, -36), (120, 100), pose)
+
+            for index in range(30):
+                present(index, index / 100)
+            self.assertFalse(surface.has_rotation_headroom())
+            for index in range(30, 50):
+                present(index, index / 100)
+            self.assertTrue(surface.has_rotation_headroom())
+            present(50, 0.52)
+            self.assertFalse(surface.has_rotation_headroom())
+            for index in range(51, 94):
+                present(index, (index + 2) / 100)
+            self.assertTrue(surface.has_rotation_headroom())
+
+    def test_composited_hud_retries_new_pixels_at_the_same_position(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        target = surface.target = Mock(retain_contents=False)
+        target.ready.side_effect = (True, False, True, True)
+        target.end.side_effect = (True, False, True)
+        surface.composited = surface.visible = True
+        view = DrivingViewport((248, 208), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 0, 0)
+        previous, current = [Image.new("RGB", (320, 280), color) for color in ("blue", "green")]
+        position, player = (-36, -36), (124, 104)
+
+        surface.present_driving(view, previous, b"old pixels", position, player, pose)
+        first_stamp, first_time = surface.last_draw, surface.last_presented
+        surface.present_driving(view, current, b"new pixels", position, player, pose)
+        self.assertIs(surface.source, previous)
+        self.assertFalse(surface.pending_bitmap)
+        self.assertIs(surface.last_presented, first_time)
+        target.write_bitmap.assert_not_called()
+
+        surface.present_driving(view, current, b"new pixels", position, player, pose)
+        self.assertTrue(surface.pending_bitmap)
+        self.assertIs(surface.last_presented, first_time)
+        target.write_bitmap.assert_called_once_with(surface.bitmap, (0, 0, 320, 280), b"new pixels")
+        surface.present_driving(view, current, None, position, player, pose)
+        self.assertFalse(surface.pending_bitmap)
+        self.assertEqual(surface.last_draw, first_stamp)
+        self.assertGreater(surface.last_presented, first_time)
+        target.write_bitmap.assert_called_once()
+
+    def test_hud_keeps_the_latest_bitmap_bytes_until_the_target_receives_them(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.software_surface = Mock(source=None, visible=True)
+        image = Image.new("RGB", (320, 280), "teal")
+        overlay.software_frame = image, b"packed map pixels"
+        view = DrivingViewport((248, 208), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 0, 0)
+        position, player = (-36, -36), (124, 104)
+        self.assertTrue(overlay.present_software_frame(view, position, player, pose))
+        self.assertEqual(overlay.software_frame, (image, b"packed map pixels"))
+        overlay.software_surface.source = image
+        self.assertTrue(overlay.present_software_frame(view, position, player, pose))
+        self.assertEqual(overlay.software_frame, (image, None))
+        overlay.software_surface.present_driving.assert_has_calls([
+            call(view, image, b"packed map pixels", position, player, pose, 1),
+            call(view, image, b"packed map pixels", position, player, pose, 1),
+        ])
+
+    def test_composited_hud_treats_occlusion_as_a_normal_present_status(self):
+        from windows import CompositedMapTarget
+
+        target = CompositedMapTarget.__new__(CompositedMapTarget)
+        target.composition = Mock()
+        target.library = Mock()
+        target._end = Mock(return_value=0)
+        target.library.minimap_composition_present.side_effect = (1, 0x087A0001, 0)
+        self.assertFalse(target.end())
+        self.assertTrue(target.end())
+        self.assertTrue(target.end())
+
+    def test_composited_hud_recreates_a_lost_target_with_the_current_map(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        failed = surface.target = Mock(retain_contents=False)
+        failed.ready.side_effect = OSError("fixture device lost")
+        surface.composited = surface.visible = True
+        current = Image.new("RGB", (320, 280), "teal")
+        surface.source, surface.bitmap = current, 13
+        surface.zoom_texture = current, 13
+        surface.sprites["player"] = 19
+        view = DrivingViewport((248, 208), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 0, 0)
+
+        with patch("windows.HardwareMapTarget") as software, patch("windows.CompositedMapTarget") as compose:
+            surface.present_driving(view, current, None, (-36, -36), (124, 104), pose)
+        failed.close.assert_called_once()
+        compose.assert_not_called()
+        software.return_value.bitmap.assert_any_call(current.size, current.tobytes("raw", "BGRX"), alpha=False)
+        self.assertIs(surface.source, current)
+        self.assertFalse(surface.composited)
+        self.assertFalse(surface.composition_allowed)
+        self.assertIsNone(surface.zoom_texture)
+        self.assertNotEqual(surface.sprites.get("player"), 19)
+
+    def test_software_hud_repairs_speed_only_while_the_map_position_is_stable(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        surface.target = Mock(retain_contents=True)
+        surface.has_rotation_headroom = Mock(return_value=True)
+        surface.visible = True
+        image = Image.new("RGB", (320, 280))
+        view = DrivingViewport((248, 208), (0, 0), 2, 0)
+        pose = Pose(0, 0, 0, 4, 0)
+        position, player = (-36, -36), (124, 104)
+
+        surface.present_driving(view, image, b"pixels", position, player, pose)
+        surface.target.push_clip.assert_not_called()
+        pose = replace(pose, speed=5)
+        surface.present_driving(view, image, None, position, player, pose)
+        surface.target.push_clip.assert_called_once_with((170, 172, 248, 208))
+        surface.target.push_clip.reset_mock()
+
+        pose = replace(pose, speed=6)
+        surface.has_rotation_headroom.return_value = False
+        surface.present_driving(view, image, None, position, player, pose)
+        surface.target.push_clip.assert_not_called()
+
+        surface.has_rotation_headroom.return_value = True
+        surface.present_driving(view, image, None, (-37, -36), player, pose)
+        surface.target.push_clip.assert_not_called()
+
+        surface.present_driving(view, image, None, position, player, pose, 1.1)
+        surface.present_driving(view, image, None, position, player, replace(pose, speed=7), 1.1)
+        surface.target.push_clip.assert_not_called()
+
+    def test_selecting_a_waypoint_invalidates_a_cached_zoom_view(self):
+        preview = MapPreview.__new__(MapPreview)
+        image, plan = object(), object()
+        frame = Mock(image=image, selection=1)
+        frame.select.return_value = (((1, 2, 3, 4), b"marker pixels"),)
+        preview.native = Mock(source=image, bitmap=17)
+        preview.road_cache = SimpleNamespace(editor_frame=frame, editor_route=plan, editor_guide=False)
+        preview.editor = SimpleNamespace(move_index=2, off_map=False)
+        preview.view = SimpleNamespace(drift_guidance=False)
+        preview.frame, preview.job = image, None
+        preview.rendered, preview.route_generation = (object(), object(), 4), 4
+        preview.recent_frames = deque([object()], maxlen=1)
+        self.assertTrue(preview.update_waypoint_selection(plan))
+        self.assertFalse(preview.recent_frames)
+        self.assertEqual(preview.route_generation, 4)
+        preview.native.patch_bitmap.assert_called_once_with((((1, 2, 3, 4), b"marker pixels"),))
+
     def test_closing_the_large_preview_returns_to_the_same_relay_route(self):
         overlay = Overlay.__new__(Overlay)
         overlay.map_preview, overlay.level = None, "fixture"
+        overlay.software_surface = overlay.startup_notice = None
         overlay.closed = False
         selected = SimpleNamespace(title="Selected route")
         plan = object()
@@ -2395,6 +4256,7 @@ class OverlayTests(unittest.TestCase):
         overlay = Overlay.__new__(Overlay)
         overlay.pose = Pose(100, 100, 4, 12, 0)
         overlay.last_pose = 20
+        overlay.pose_received_at = None
         overlay.trail = deque([(100, 100, False)])
         overlay.map_preview = SimpleNamespace(center=(175, 160), editor=SimpleNamespace(off_map=False))
         overlay.catalog = None
@@ -2561,6 +4423,56 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(joined.getpixel((12, 6))[3], 255)
         self.assertEqual(joined.getpixel((0, 6))[3], 0)
 
+    def test_modifier_zoom_checks_the_foreground_only_for_real_wheel_input(self):
+        window = ZoomKeys.__new__(ZoomKeys)
+        window.menu_open = False
+        window.game_in_front = Mock(return_value=True)
+        window.key_down = Mock(return_value=False)
+        window.zoom = Mock()
+        window.controls = SimpleNamespace(DefSubclassProc=Mock(return_value=51))
+
+        def dispatch():
+            self.assertEqual(window.message(7, 0xFF, 0, 2, 1, 0), 51)
+
+        buttons = 0
+        def raw_data(_input, _command, payload, _size, _header_size):
+            cast(payload, POINTER(RawInput)).contents.mouse.buttons = buttons
+            return len(bytes(RawInput()))
+
+        window.user32 = SimpleNamespace(GetRawInputData=Mock(side_effect=raw_data))
+        dispatch()
+        window.game_in_front.assert_not_called()
+        window.user32.GetRawInputData.assert_not_called()
+
+        window.key_down.return_value = True
+        dispatch()
+        window.game_in_front.assert_not_called()
+        window.user32.GetRawInputData.assert_called_once()
+
+        buttons = 0x0400 | ((-120 & 0xFFFF) << 16)
+        dispatch()
+        window.game_in_front.assert_called_once()
+        window.zoom.assert_called_once_with(-1)
+
+        buttons = 0x0400 | (120 << 16)
+        window.game_in_front.return_value = False
+        dispatch()
+        self.assertEqual(window.game_in_front.call_count, 2)
+        window.zoom.assert_called_once_with(-1)
+
+        window.game_in_front.return_value = True
+        dispatch()
+        self.assertEqual(window.zoom.call_args_list, [call(-1), call(1)])
+
+        buttons = 0x0400
+        dispatch()
+        self.assertEqual(window.game_in_front.call_count, 3)
+        window.menu_open = True
+        buttons = 0x0400 | (120 << 16)
+        dispatch()
+        self.assertEqual(window.game_in_front.call_count, 3)
+        self.assertEqual(window.zoom.call_count, 2)
+
     def test_overlay_window_hides_when_another_app_gets_focus(self):
         events = []
 
@@ -2687,6 +4599,33 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(len(editor.draft.points), 50)
         editor.details.configure.assert_called_with(text="Route limit is 50 waypoints.")
 
+    def test_route_editor_prepares_roads_once_and_discards_stale_completion(self):
+        first = MapLayers(LevelData("First", [([(0, 0, 0, 8), (50, 0, 0, 8)], 1)], [], []))
+        second = MapLayers(LevelData("Second", [([(0, 0, 0, 8), (100, 0, 0, 8)], 1)], [], []))
+        old, current = Future(), Future()
+        worker = Mock()
+        worker.submit.side_effect = (old, current)
+        editor = DriftEditor.__new__(DriftEditor)
+        editor.view = SimpleNamespace(worker=worker, root=Mock())
+        editor.scene, editor.graph, editor.graph_job = first, None, None
+        editor.surface, editor.draft, editor.preview = Mock(), Route(), Plan([], [], 0)
+        editor.selected, editor.saved, editor.refresh = "", {}, Mock()
+        self.assertIsNone(editor.graph_for_scene())
+        stale = editor.graph_job
+        self.assertIsNone(editor.graph_for_scene())
+        self.assertEqual(worker.submit.call_count, 1)
+        editor.scene = second
+        self.assertIsNone(editor.graph_for_scene())
+        next_job = editor.graph_job
+        self.assertTrue(old.cancelled())
+        editor.finish_graph(stale)
+        self.assertIsNone(editor.graph)
+        graph = RoadGraph(second.level.roads)
+        current.set_result(graph)
+        editor.finish_graph(next_job)
+        self.assertIs(editor.graph_for_scene(), graph)
+        editor.refresh.assert_called_once_with(prefix=editor.preview)
+
     def test_move_waypoint_keeps_unrelated_legs_and_updates_pin_indices(self):
         pins = ((0, 0, 4), (40, 0, 4), (80, 0, 4), (120, 0, 4), (160, 0, 4))
         road = RoadGraph([([(0, 0, 4, 8), (200, 0, 4, 8)], 1)])
@@ -2714,6 +4653,23 @@ class OverlayTests(unittest.TestCase):
             self.assertTrue(options["creationflags"] & subprocess.CREATE_NO_WINDOW)
             self.assertTrue(options["startupinfo"].dwFlags & subprocess.STARTF_USESHOWWINDOW)
             self.assertEqual(options["startupinfo"].wShowWindow, subprocess.SW_HIDE)
+
+    def test_preloaded_map_job_is_kept_when_the_same_level_finishes_loading(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.level_job = None
+        overlay.worker = Mock()
+        overlay.args = SimpleNamespace(game=Path("game"), profile=Path("profile"), shared_maps=None)
+        overlay.data_folder, overlay.relay = Path("app"), None
+        overlay.queue_level_assets("italy", preload=True)
+        future = overlay.worker.submit.return_value
+        overlay.queue_level_assets("italy")
+        self.assertEqual(overlay.level_job, ("italy", future))
+        self.assertEqual(overlay.preloaded_level, "italy")
+        self.assertEqual(overlay.worker.submit.call_count, 1)
+        future.cancel.assert_not_called()
+        overlay.queue_level_assets("west_coast_usa", preload=True)
+        future.cancel.assert_called_once()
+        self.assertEqual(overlay.level_job[0], "west_coast_usa")
 
     def test_window_placement_persists_the_latest_size_and_position_across_launches(self):
         with TemporaryDirectory() as directory:
@@ -2746,6 +4702,283 @@ class OverlayTests(unittest.TestCase):
         self.assertTrue(window.game_in_front(12))
         self.assertFalse(window.game_in_front(13))
         self.assertFalse(window.game_in_front(7))
+
+
+    def test_software_hud_presentation_failure_restores_the_canvas_image(self):
+        overlay = Overlay.__new__(Overlay)
+        image = Image.new("RGB", (8, 8), "white")
+        overlay.software_frame = image, b"frame"
+        presenter = overlay.software_surface = Mock(visible=True)
+        presenter.present_driving.side_effect = OSError("Device lost")
+        overlay.present_hud_frame = Mock()
+        self.assertFalse(overlay.present_software_frame(Mock(), (0, 0), (0, 0), Mock()))
+        presenter.close.assert_called_once()
+        overlay.present_hud_frame.assert_called_once_with(image)
+        self.assertIsNone(overlay.software_frame)
+        self.assertFalse(overlay.software_presentation)
+
+    def test_software_hud_zoom_keeps_the_player_aligned_in_the_cached_map(self):
+        overlay = Overlay.__new__(Overlay)
+        view = DrivingViewport((350, 300), (100, 200), 2, 0)
+        pose = Pose(104, 205, 0, 30, 0)
+        overlay.software_frame = Image.new("RGB", view.raster_size), None
+        overlay.software_surface = Mock(visible=True)
+        overlay.present_software_frame = Mock(return_value=True)
+        self.assertTrue(overlay.present_cached_zoom(view, 2.7, pose))
+        displayed, origin, player, displayed_pose, ratio = overlay.present_software_frame.call_args.args
+        dx, dy = view.player_offset(pose)
+        self.assertEqual((displayed.scale, player, displayed_pose, ratio), (2.7, (175, 150), pose, 1.35))
+        self.assertAlmostEqual(origin[0] + (175 + view.padding + dx) * ratio, 175)
+        self.assertAlmostEqual(origin[1] + (150 + view.padding + dy) * ratio, 150)
+
+    def test_software_hud_zoom_out_holds_the_previous_frame_until_coverage_is_ready(self):
+        overlay = Overlay.__new__(Overlay)
+        view = DrivingViewport((350, 300), (100, 200), 2, 0)
+        pose = Pose(104, 205, 0, 30, 0)
+        overlay.software_frame = Image.new("RGB", view.raster_size), None
+        overlay.software_surface = Mock(visible=True)
+        overlay.present_software_frame = Mock(return_value=True)
+        self.assertTrue(overlay.present_cached_zoom(view, 1.5, pose))
+        overlay.present_software_frame.assert_not_called()
+        overlay.software_surface.visible = False
+        self.assertTrue(overlay.present_cached_zoom(view, 1.5, pose))
+        self.assertIs(overlay.present_software_frame.call_args.args[0], view)
+        self.assertFalse(overlay.present_cached_zoom(view, 1.5, Pose(250, 400, 0, 30, 0)))
+
+    def test_large_preview_zoom_reuses_the_bitmap_and_releases_its_cpu_image(self):
+        from map_preview import PreviewOverviewWork
+
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = NativePreview(Mock(), software=True, retain_previous=True)
+        surface.target = Mock()
+        surface.target.bitmap.side_effect = (100, 101)
+        preview = MapPreview.__new__(MapPreview)
+        preview.native = surface
+        preview.recent_frames = deque(maxlen=1)
+        preview.zoom_frames = deque(maxlen=2)
+        preview.presented = preview.texture_job = None
+        refinement, refinement_job = PreviewOverviewWork(), Future()
+        refinement.ready.clear()
+        preview.atlas_job = None, refinement_job, refinement
+        view = MapViewport((340, 250), (100, 200), 160)
+        near_view = replace(view, zoom=130)
+        scene = object()
+        far_key, near_key = (view, scene, 1), (near_view, scene, 1)
+        far = Image.new("RGB", (460, 370))
+        near = Image.new("RGB", far.size)
+        far_image, near_image = ref(far), ref(near)
+        preview.rendered, preview.frame, preview.frame_photo = far_key, far, None
+        surface.update_bitmap(far, b"far")
+        with patch("map_preview.PREVIEW_TEXTURE_CACHE_PIXELS", 100_000):
+            preview.use_frame(near_key, near, texture=b"near")
+            surface.update_bitmap(near, b"near")
+            del far
+            self.assertIsNone(far_image())
+            self.assertIsInstance(preview.recent_frames[0][1], PreviewTextureRef)
+            preview.reuse_frame(far_key)
+            surface.update_bitmap(preview.frame, None)
+            del near
+            self.assertIsNone(near_image())
+            self.assertEqual(surface.bitmap, 100)
+            preview.reuse_frame(near_key)
+            surface.update_bitmap(preview.frame, None)
+            self.assertEqual(surface.bitmap, 101)
+            self.assertEqual(surface.target.bitmap.call_count, 2)
+            preview.use_tk()
+        self.assertTrue(refinement.cancelled.is_set())
+        self.assertTrue(refinement.ready.is_set())
+        self.assertTrue(refinement_job.cancelled())
+        self.assertIsNone(preview.rendered)
+        self.assertIsNone(preview.frame)
+        self.assertEqual(list(preview.recent_frames), [])
+
+    def test_cached_waypoint_labels_match_full_text_at_fractional_positions(self):
+        from render import draw_waypoints, map_font, waypoint_glyph
+
+        positions = ((0, -1.3, 13.82), (9, 25.125, 28.51), (49, 31.16, 34.75))
+        expected = Image.new("RGB", (80, 80), "#345348")
+        actual = expected.copy()
+        font = map_font()
+        waypoint_glyph.cache_clear()
+
+        for selection in (None, 9, 49, None):
+            draw_waypoints(ImageDraw.Draw(expected), positions, font, selection)
+            draw_waypoints(ImageDraw.Draw(actual), positions, font, selection, cache_labels=True)
+            self.assertEqual(expected.tobytes(), actual.tobytes())
+        self.assertEqual(waypoint_glyph.cache_info().hits, 9)
+
+    def test_preview_reuses_a_scaled_backing_bitmap_and_releases_it_on_failure(self):
+        preview = NativePreview.__new__(NativePreview)
+        preview.target, preview.bitmap = Mock(), 11
+        preview.atlas_bitmap = None
+        preview.background = (0, 0, 0, 1)
+        preview.scaled_key = preview.scaled_surface = None
+        preview.scaled_supported = True
+        size = (1920, 1080)
+        view = MapViewport(size, (0, 0), 100)
+        key = view, view, preview.bitmap, None
+        projection = 1.22, 0, 0, 1.22, -135, -83
+        bounds = (-135, -83, 2015, 1154)
+        with patch("windows.CompatibleMapSurface") as make:
+            backing = make.return_value
+            backing.surface_size, backing.bitmap.value = size, 123
+            self.assertEqual(preview.prepare_scaled_view(key, projection, False, None, bounds), 123)
+            self.assertEqual(preview.prepare_scaled_view(key, projection, False, None, bounds), 123)
+            backing.compose.assert_called_once()
+            backing.compose.side_effect = OSError("Device unavailable")
+            moved = replace(view, center=(10, 20))
+            moved_key = moved, view, preview.bitmap, None
+            self.assertIsNone(preview.prepare_scaled_view(moved_key, projection, False, None, bounds))
+            self.assertIsNone(preview.prepare_scaled_view(moved_key, projection, False, None, bounds))
+            backing.close.assert_called_once()
+            make.assert_called_once()
+            self.assertIsNone(preview.scaled_surface)
+            self.assertIsNone(preview.scaled_key)
+
+    def test_preview_damage_keeps_a_distant_marker_repaint_local(self):
+        surface = NativePreview.__new__(NativePreview)
+        size = (1920, 1080)
+        old_marker, new_marker = (100, 100, 0), (1800, 900, 1.3)
+        surface.last_draw = None, old_marker, None
+        surface.pending_damage = []
+
+        self.assertEqual(surface.damage_regions(size, 0, 0, 1, new_marker),
+                         [(79, 79, 121, 121), (1779, 879, 1821, 921)])
+        self.assertEqual(surface.damage_regions(size, 0, 0, 1, (103, 97, 0)),
+                         [(79, 76, 124, 121)])
+        surface.pending_damage = [(3, 3, 6, 6)]
+        self.assertEqual(surface.damage_regions(size, -40, -40, 1, old_marker), [])
+
+    def test_editor_image_stays_readable_until_the_navigating_worker_finishes(self):
+        preview = MapPreview.__new__(MapPreview)
+        view = MapViewport((1600, 1200), (10, 20), 100)
+        scene = object()
+        image = Image.new("RGB", (1800, 1400))
+        preview.rendered, preview.frame = (view, scene, 1), image
+        preview.road_cache = SimpleNamespace(editor_frame=SimpleNamespace(image=image, reuse_source=None))
+        preview.native = SimpleNamespace(target=object(), source=image)
+        preview.recent_frames = deque([(preview.rendered, image, None)])
+        preview.texture_job = None
+        reader = Future()
+        preview.zoom_job = image, view, reader
+        edit = view, scene, 2
+
+        self.assertIsNone(preview.hand_off_editor_image(edit))
+        self.assertIs(preview.frame, image)
+        self.assertIs(preview.native.source, image)
+        reader.set_result(None)
+        self.assertIsNone(preview.hand_off_editor_image((replace(view, zoom=85), scene, 2)))
+        reservation = preview.hand_off_editor_image(edit)
+        self.assertIsInstance(reservation, PreviewTextureRef)
+        self.assertIs(preview.frame, reservation)
+        self.assertIs(preview.native.source, reservation)
+        self.assertIs(preview.road_cache.editor_frame.image, image)
+        self.assertFalse(preview.recent_frames)
+
+    def test_route_sampling_chooses_the_first_vertex_at_a_repeated_distance(self):
+        line = ((0, 0, 0, 6), (3.5, 0, 7, 8), (3.5, 0, 15, 12), (7, 0, 14, 6), (14, 0, 28, 6))
+        points, length = sample(line)
+
+        self.assertEqual(length, 14)
+        self.assertEqual(points, [line[0], line[1], line[3], (10.5, 0, 21, 6), line[-1]])
+
+    def test_native_preview_layers_match_the_existing_masked_paste(self):
+        from random import Random
+
+        import native_raster
+        from render import Layer
+
+        if native_raster._compose is None:
+            self.skipTest("optional native layer compositor unavailable")
+        rng = Random(183)
+        source = Image.frombytes("RGBA", (79, 103), rng.randbytes(79 * 103 * 4))
+        source.paste((105, 119, 124, 255), (0, 0, 79, 42))
+        source.paste((0, 0, 0, 0), (0, 65, 79, 103))
+        layer = Layer(source, 0, 0, 1)
+        parts = [((519, 421), (0.25, 0.75, 77.5, 100.5), (39, 4)),
+                 ((213, 111), (1.5, 9.25, 75.25, 99.5), (97, 100))]
+        background = Image.frombytes("RGB", (563, 439), rng.randbytes(563 * 439 * 3))
+        expected = background.copy()
+        for area in parts:
+            layer.paint_resized(expected, *area)
+
+        pixels = native_raster.pack_pixels(background, "RGBX")
+        span = background.width * 4
+        rows = (pixels[start:start + span] for start in range(0, len(pixels), span))
+        actual = native_raster.compose_north_up(background.size, [(layer.image, area) for area in parts], rows)
+        self.assertIsNotNone(actual)
+        self.assertEqual(actual.tobytes(), expected.tobytes())
+
+    def test_north_up_grid_buffer_matches_pillow_lines_at_fractional_centers(self):
+        from render import PAPER, preview_grid_rows
+
+        size = (319, 265)
+        bounds = (39, 15, 86, 170)
+        cropped_size = (bounds[2] - bounds[0], bounds[3] - bounds[1])
+        for x, y, scale, spacing in ((-50.643, 425.99, 1.732, 100), (14.2, -7.83, 2.625, 10)):
+            expected = Image.new("RGB", size, PAPER)
+            paint_grid(expected, x, y, scale, 0, spacing)
+            rows = preview_grid_rows(size, x, y, scale, spacing)
+            actual = Image.frombytes("RGB", size, b"".join(rows), "raw", "RGBX")
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+            rows = preview_grid_rows(size, x, y, scale, spacing, bounds)
+            actual = Image.frombytes("RGB", cropped_size, b"".join(rows), "raw", "RGBX")
+            self.assertEqual(actual.tobytes(), expected.crop(bounds).tobytes())
+
+    def test_software_hud_restores_only_a_parked_detailed_zoom_and_reuses_the_native_texture(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        surface.target = Mock()
+        surface.target.bitmap.side_effect = (11, 12)
+        overlay = Overlay.__new__(Overlay)
+        overlay.software_surface = surface
+        overlay.software_zoom_frame = None
+        overlay.software_frame_is_detailed = True
+        center, rotation = (-350, 75), 0.27
+        distant = DrivingViewport((284, 240), center, 1.5, rotation)
+        near = replace(distant, scale=2.025)
+        distant_key, near_key = ("map", "vehicle", 120), ("map", "vehicle", 88.89)
+        first, second = (Image.new("RGB", distant.raster_size, color) for color in ("navy", "teal"))
+        parked = Pose(*center, 32, 0, rotation)
+        overlay.driving_frame, overlay.software_frame = (distant_key, distant), (first, None)
+        surface.update_bitmap(first, first.tobytes("raw", "BGRX"))
+        self.assertFalse(overlay.restore_software_zoom(near_key, parked, rotation))
+        self.assertEqual(surface.zoom_texture[1], 11)
+        surface.update_bitmap(second, second.tobytes("raw", "BGRX"))
+        surface.target.write_bitmap.assert_not_called()
+        overlay.driving_frame, overlay.software_frame = (near_key, near), (second, None)
+        self.assertTrue(overlay.restore_software_zoom(distant_key, parked, rotation))
+        self.assertIs(overlay.software_frame[0], first)
+        self.assertEqual(surface.bitmap, 11)
+        self.assertEqual(surface.target.bitmap.call_count, 2)
+        self.assertEqual(surface.zoom_texture[1], 12)
+        self.assertFalse(overlay.restore_software_zoom(("new map", "vehicle", 88.89), parked, rotation))
+        self.assertIsNone(overlay.software_zoom_frame)
+        surface.target.drop.assert_called_with(12)
+        overlay.software_frame_is_detailed = False
+        self.assertFalse(overlay.restore_software_zoom(near_key, parked, rotation))
+        self.assertIsNone(surface.zoom_texture)
+
+    def test_software_hud_refills_an_unreserved_bitmap_and_can_replace_it_on_error(self):
+        with patch("map_preview.tk.Frame") as widget:
+            widget.return_value.bindtags.return_value = ("surface", "Frame")
+            surface = SoftwareDrivingSurface(Mock())
+        surface.target = Mock()
+        surface.target.bitmap.side_effect = (11, 12)
+        first, second, third = [Image.new("RGB", (3, 2), color) for color in ("black", "blue", "green")]
+        surface.update_bitmap(first, first.tobytes("raw", "BGRX"))
+        data = second.tobytes("raw", "BGRX")
+        surface.update_bitmap(second, data)
+        self.assertIs(surface.source, second)
+        self.assertEqual(surface.bitmap, 11)
+        surface.target.write_bitmap.assert_called_once_with(11, (0, 0, 3, 2), data)
+        surface.target.write_bitmap.side_effect = OSError("fixture target cannot refill")
+        surface.update_bitmap(third, third.tobytes("raw", "BGRX"))
+        self.assertIs(surface.source, third)
+        self.assertEqual(surface.bitmap, 12)
+        surface.target.drop.assert_called_with(11)
 
 
 if __name__ == "__main__":

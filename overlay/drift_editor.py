@@ -9,7 +9,7 @@ import re
 import tkinter as tk
 from tkinter import filedialog
 
-from drift import (MAX_POINTS, MAX_ROUTE_TITLE, MAX_WAYPOINT_SNAP, RoadGraph, Route, RouteStore,
+from drift import (MAX_POINTS, MAX_ROUTE_TITLE, MAX_WAYPOINT_SNAP, Plan, RoadGraph, Route, RouteStore,
                    markers_for, move_waypoint, plan_route, public_editor_name, read_route, route_start_pose, valid_point,
                    version_time)
 from drift_arrows import ARROW_MODES
@@ -46,6 +46,7 @@ class DriftEditor:
         self.level = level
         self.new_route = Route(map_name=map_name, map_fingerprint=map_fingerprint)
         self.scene = self.graph = None
+        self.graph_job = None
         self.saved = store.load(level)[1] if level else {}
         self.active = self.selected = ""
         self.confirm_delete = ""
@@ -209,7 +210,9 @@ class DriftEditor:
             if self.draft is not None and allowed:
                 self.refresh(prefix=self.preview)
         if self.allowed and self.active in self.saved and self.plan is None:
-            self.replace_plan(self.plan_saved(self.frozen_route(self.active)))
+            plan = self.plan_saved(self.frozen_route(self.active))
+            if plan is not None:
+                self.replace_plan(plan)
         if solo != self.start_visible:
             self.start_visible = solo
             if self.panel:
@@ -281,11 +284,39 @@ class DriftEditor:
     def graph_for_scene(self):
         if self.graph is None:
             level = self.scene.level if self.scene and not self.scene.preview_only else None
-            self.graph = RoadGraph(level.roads, level.runtime_roads) if level else RoadGraph([])
+            if not level or not level.roads:
+                self.graph = RoadGraph([])
+            elif self.graph_job is None or self.graph_job[0] is not self.scene:
+                if self.graph_job is not None:
+                    self.graph_job[1].cancel()
+                self.graph_job = self.scene, self.view.worker.submit(RoadGraph, level.roads, level.runtime_roads)
+                self.view.root.after(15, self.finish_graph, self.graph_job)
         return self.graph
 
+    def finish_graph(self, request):
+        if self.graph_job is not request:
+            return
+        scene, future = request
+        if scene is not self.scene:
+            future.cancel()
+        elif not future.done():
+            self.view.root.after(15, self.finish_graph, request)
+            return
+        self.graph_job = None
+        if scene is not self.scene:
+            return
+        try:
+            self.graph = future.result()
+        except (OSError, ValueError, MemoryError, RuntimeError):
+            self.graph = RoadGraph([])
+        if self.surface is not None and self.draft is not None:
+            if self.selected in self.saved and self.draft is self.saved[self.selected] and not self.draft.line:
+                self.draft = self.frozen_route(self.selected)
+            self.refresh(prefix=self.preview)
+
     def plan_saved(self, route):
-        return plan_route(route, None if route.line else self.graph_for_scene())
+        graph = None if route.line else self.graph_for_scene()
+        return plan_route(route, graph) if route.line or graph is not None else None
 
     def set_off_map_scene(self, scene):
         self.scene, self.graph = scene, None
@@ -349,7 +380,10 @@ class DriftEditor:
         route = self.saved[name]
         if route.line:
             return route
-        plan = plan_route(route, self.graph_for_scene(), legacy=True)
+        graph = self.graph_for_scene()
+        if graph is None:
+            return route
+        plan = plan_route(route, graph, legacy=True)
         if len(plan.line) < 2:
             return route
         frozen = replace(route, line=plan.line, vertices=plan.vertices).relay_edited(route)
@@ -401,28 +435,35 @@ class DriftEditor:
 
     def refresh(self, preview=None, *, prefix=None):
         graph = self.graph_for_scene()
-        self.preview = preview if preview is not None else plan_route(self.draft, graph, prefix=prefix)
+        if preview is None:
+            preview = ((prefix or Plan([(*point, 0) for point in self.draft.points], [], 0))
+                       if graph is None and not self.draft.line
+                       else plan_route(self.draft, graph, prefix=prefix))
+        self.preview = preview
         saved = self.saved.get(self.selected)
-        can_show = saved and self.draft == saved
+        can_show = saved and self.draft == saved and (saved.line or graph is not None)
         self.show_button.configure(state="normal" if can_show else "disabled")
         self.confirm_delete = ""
         self.delete_button.configure(text="Delete", state="normal" if saved else "disabled")
-        self.export_button.configure(state="normal" if saved else "disabled")
+        self.export_button.configure(state="normal" if saved and (saved.line or graph is not None) else "disabled")
         self.versions_button.configure(state="normal" if saved else "disabled")
         self.update_start_button()
         count = len(self.draft.points)
         tip = ROUTE_MESSAGES.get(self.preview.issue, f"{count}/{MAX_POINTS} waypoints · Click to add · Drag to pan")
-        self.move_button.configure(state="normal" if count and graph.segments else "disabled",
+        can_edit_roads = bool(graph and graph.segments)
+        self.move_button.configure(state="normal" if count and can_edit_roads else "disabled",
                                    text="Cancel move" if self.move_mode else "Move waypoint")
         if self.move_mode:
             tip = ("Click the waypoint to move." if self.move_index is None else
                    f"Click the new position for waypoint {self.move_index + 1}.")
-        if not graph.segments:
+        if graph is None:
+            tip = "Preparing roads for route editing…"
+        elif not can_edit_roads:
             tip = ("Loading road data…" if self.off_map and self.surface.scene_job else
                    "Waypoint editing needs this map’s road data." if self.off_map else "This map has no usable road data.")
-        if self.off_map:
-            for button in (self.loop_button, self.undo_button, self.clear_button):
-                button.configure(state="normal" if graph.segments else "disabled")
+        road_state = "disabled" if graph is None or (self.off_map and not can_edit_roads) else "normal"
+        for button in (self.loop_button, self.undo_button, self.clear_button):
+            button.configure(state=road_state)
         self.details.configure(text=tip)
         if self.surface:
             self.surface.editor_changed()
@@ -630,7 +671,7 @@ class DriftEditor:
             return
         route = self.frozen_route(self.selected)
         plan = self.plan_saved(route)
-        if not plan.legs:
+        if plan is None or not plan.legs:
             self.details.configure(text="This route has no visible path.")
             return
         self.activate(self.selected, plan)
@@ -917,6 +958,7 @@ class DriftEditor:
         dx, dy = event.x - x, event.y - y
         if scale > 0 and (math.hypot(dx, dy) >= 5 or self.surface.center != center):
             self.surface.center = (center[0] - dx / scale, center[1] + dy / scale)
+            self.surface.request_view_update()
 
     def up(self, event):
         if self.surface is None or self.pointer is None or self.draft is None or not self.allowed:
@@ -941,7 +983,7 @@ class DriftEditor:
         if not valid_point(value):
             return
         graph = self.graph_for_scene()
-        if not graph.segments:
+        if graph is None or not graph.segments:
             return
         radius = max(2, min(MAX_WAYPOINT_SNAP, 8 / scale))
         anchor = (graph.snap(value, radius, elevation_weight=0) if self.off_map and not points
@@ -968,6 +1010,8 @@ class DriftEditor:
             return
         index = self.move_index
         graph = self.graph_for_scene()
+        if graph is None:
+            return
         radius = max(2, min(MAX_WAYPOINT_SNAP, 8 / scale))
         target = (x, y, points[index][2])
         anchor = graph.waypoint_match(target, radius, index in self.draft.gaps)

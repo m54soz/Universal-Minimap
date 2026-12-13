@@ -2,11 +2,14 @@
 
 import ctypes as c
 from ctypes import wintypes as w
+from functools import lru_cache
 import json
 from ntpath import basename
+from pathlib import Path
 from re import fullmatch
 import sys
 import time
+from uuid import UUID
 
 from map_cache import write_bytes
 
@@ -30,12 +33,338 @@ OVERLAY_TITLE = "Universal Minimap Overlay"
 THREAD_PRIORITY_BELOW_NORMAL = -1
 
 
-def lower_worker_priority():
+class PresentationTimer:
+    """Request finer Tk timer wakeups only while the minimap is presenting motion."""
+
+    def __init__(self):
+        self.active = False
+        self.winmm = None
+        # Older Windows versions interpret this as a system-wide request.
+        if sys.platform == "win32" and sys.getwindowsversion().build >= 19041:
+            self.winmm = c.WinDLL("winmm", use_last_error=True)
+            self.winmm.timeBeginPeriod.argtypes = [w.UINT]
+            self.winmm.timeBeginPeriod.restype = w.UINT
+            self.winmm.timeEndPeriod.argtypes = [w.UINT]
+            self.winmm.timeEndPeriod.restype = w.UINT
+
+    def set_active(self, active):
+        if not self.winmm or active == self.active:
+            return
+        if active:
+            self.active = self.winmm.timeBeginPeriod(1) == 0
+        else:
+            self.winmm.timeEndPeriod(1)
+            self.active = False
+
+
+class _PixelSize(c.Structure):
+    _fields_ = [("width", w.UINT), ("height", w.UINT)]
+
+
+class _PixelRect(c.Structure):
+    _fields_ = [("left", w.UINT), ("top", w.UINT), ("right", w.UINT), ("bottom", w.UINT)]
+
+
+class _PixelFormat(c.Structure):
+    _fields_ = [("format", w.UINT), ("alpha", w.UINT)]
+
+
+class _Point(c.Structure):
+    _fields_ = [("x", c.c_float), ("y", c.c_float)]
+
+
+class _RenderTargetProperties(c.Structure):
+    _fields_ = [("type", w.UINT), ("format", _PixelFormat), ("dpi_x", c.c_float), ("dpi_y", c.c_float),
+                ("usage", w.UINT), ("min_level", w.UINT)]
+
+
+class _WindowTargetProperties(c.Structure):
+    _fields_ = [("window", w.HWND), ("size", _PixelSize), ("present", w.UINT)]
+
+
+class _BitmapProperties(c.Structure):
+    _fields_ = [("format", _PixelFormat), ("dpi_x", c.c_float), ("dpi_y", c.c_float)]
+
+
+def _com_method(obj, index, result, *args):
+    # IUnknown and the Direct2D interfaces use the vtable order in d2d1.h.
+    table = c.cast(obj, c.POINTER(c.POINTER(c.c_void_p)))[0]
+    invoke = c.WINFUNCTYPE(result, c.c_void_p, *args)(table[index])
+    return lambda *values: invoke(obj, *values)
+
+
+def _check_d2d(result, action):
+    if result < 0:
+        raise OSError(result & 0xFFFFFFFF, action)
+
+
+class HardwareMapTarget:
+    """Direct2D window target. All calls run on the Tk window's thread."""
+
+    def __init__(self, window, size, *, software=False, retain_contents=False):
+        self.factory, self.target = c.c_void_p(), c.c_void_p()
+        self.trail_brush = c.c_void_p()
+        self.bitmaps = set()
+        self.surface_size = size
+        self.background = (c.c_float * 4)()
+        self.matrix = (c.c_float * 6)()
+        self.rectangle = (c.c_float * 4)()
+        self.software = software
+        self.retain_contents = retain_contents
+        try:
+            create_factory = c.WinDLL("d2d1").D2D1CreateFactory
+            create_factory.argtypes = (w.UINT, c.c_void_p, c.c_void_p, c.c_void_p)
+            create_factory.restype = c.c_long
+            iid = UUID("06152247-6f50-465a-9245-118bfd3b6007").bytes_le
+            _check_d2d(create_factory(0, (c.c_byte * 16).from_buffer_copy(iid), None, c.byref(self.factory)),
+                       "Create Direct2D factory")
+            self.create_window_target(window, size)
+            self._create_bitmap = _com_method(self.target, 4, c.c_long, _PixelSize, c.c_char_p, w.UINT,
+                                               c.c_void_p, c.c_void_p)
+            solid_brush = _com_method(self.target, 8, c.c_long, c.c_void_p, c.c_void_p, c.c_void_p)
+            trail_color = (c.c_float * 4)(0x58 / 255, 0xA3 / 255, 0xAA / 255, 1)
+            _check_d2d(solid_brush(trail_color, None, c.byref(self.trail_brush)), "Create vehicle trail brush")
+            self._draw_line = _com_method(self.target, 15, None, _Point, _Point, c.c_void_p, c.c_float, c.c_void_p)
+            self._draw_bitmap = _com_method(self.target, 26, None, c.c_void_p, c.c_void_p, c.c_float, w.UINT,
+                                             c.c_void_p)
+            self._set_transform = _com_method(self.target, 30, None, c.c_void_p)
+            self._push_clip = _com_method(self.target, 45, None, c.c_void_p, w.UINT)
+            self._pop_clip = _com_method(self.target, 46, None)
+            self._clear = _com_method(self.target, 47, None, c.c_void_p)
+            self._begin = _com_method(self.target, 48, None)
+            self._end = _com_method(self.target, 49, c.c_long, c.c_void_p, c.c_void_p)
+        except OSError:
+            self.close()
+            raise
+
+    def create_window_target(self, window, size):
+        create_target = _com_method(self.factory, 14, c.c_long, c.c_void_p, c.c_void_p, c.c_void_p)
+        # BGRA8, opaque window. DWM controls display timing.
+        props = _RenderTargetProperties(1 if self.software else 2, _PixelFormat(87, 3), 96, 96, 0, 0)
+        # Present immediately, and retain the previous image for preview marker updates.
+        hwnd_props = _WindowTargetProperties(window, _PixelSize(*size), 3 if self.retain_contents else 2)
+        _check_d2d(create_target(c.byref(props), c.byref(hwnd_props), c.byref(self.target)),
+                   "Create hardware minimap target")
+        self._resize = _com_method(self.target, 58, c.c_long, c.c_void_p)
+
+    def bitmap(self, size, pixels, *, alpha=True):
+        bitmap = c.c_void_p()
+        props = _BitmapProperties(_PixelFormat(87, 1 if alpha else 3), 96, 96)
+        _check_d2d(self._create_bitmap(_PixelSize(*size), pixels, 4 * size[0], c.byref(props), c.byref(bitmap)),
+                   "Create minimap texture")
+        self.bitmaps.add(bitmap.value)
+        return bitmap.value
+
+    @staticmethod
+    def copy_bitmap(destination, source, offset, bounds):
+        # ID2D1Bitmap::CopyFromBitmap. The first two unsigned values are the destination point.
+        copy = _com_method(destination, 8, c.c_long, c.c_void_p, c.c_void_p, c.c_void_p)
+        _check_d2d(copy(c.byref(_PixelSize(*offset)), source, c.byref(_PixelRect(*bounds))),
+                   "Copy cached minimap pixels")
+
+    @staticmethod
+    def write_bitmap(bitmap, bounds, pixels):
+        # ID2D1Bitmap::CopyFromMemory. The patch uses tightly packed BGRA rows.
+        write = _com_method(bitmap, 10, c.c_long, c.c_void_p, c.c_char_p, w.UINT)
+        pitch = 4 * (bounds[2] - bounds[0])
+        _check_d2d(write(c.byref(_PixelRect(*bounds)), pixels, pitch), "Upload new minimap pixels")
+
+    def drop(self, bitmap):
+        if bitmap in self.bitmaps:
+            self.bitmaps.remove(bitmap)
+            _com_method(bitmap, 2, w.UINT)()
+
+    def begin(self, size, background, *, clear=True):
+        if self.surface_size != size:
+            _check_d2d(self._resize(c.byref(_PixelSize(*size))), "Resize hardware minimap")
+            self.surface_size = size
+        self._begin()
+        if clear:
+            self.background[:] = background
+            self._clear(self.background)
+
+    def transform(self, xx=1, xy=0, yx=0, yy=1, dx=0, dy=0):
+        self.matrix[:] = xx, xy, yx, yy, dx, dy
+        self._set_transform(self.matrix)
+
+    def draw(self, bitmap, bounds=None):
+        if bounds is None:
+            self._draw_bitmap(bitmap, None, 1.0, 1, None)
+        else:
+            self.rectangle[:] = bounds
+            self._draw_bitmap(bitmap, self.rectangle, 1.0, 1, None)
+
+    def push_clip(self, bounds):
+        self.rectangle[:] = bounds
+        self._push_clip(self.rectangle, 1)
+
+    def pop_clip(self):
+        self._pop_clip()
+
+    def draw_around(self, bitmap, covered):
+        """Draw overview pixels outside the opaque preview texture."""
+        width, height = self.surface_size
+        left, top, right, bottom = covered
+        # Leave a pixel of overlap for fractional device coordinates and clipping.
+        x0, y0 = max(0, int(left + 2)), max(0, int(top + 2))
+        x1, y1 = min(width, int(right - 1)), min(height, int(bottom - 1))
+        if x0 >= x1 or y0 >= y1:
+            self.draw(bitmap)
+            return
+        overview = tuple(self.matrix)
+        for x, y, right, bottom in ((0, 0, width, y0), (0, y1, width, height),
+                                    (0, y0, x0, y1), (x1, y0, width, y1)):
+            if right > x and bottom > y:
+                self.transform()
+                self.rectangle[:] = x, y, right, bottom
+                self._push_clip(self.rectangle, 1)
+                try:
+                    self.transform(*overview)
+                    self.draw(bitmap)
+                finally:
+                    self._pop_clip()
+
+    def end(self):
+        _check_d2d(self._end(None, None), "Present hardware minimap")
+
+    def trail_segment(self, start, end):
+        self._draw_line(_Point(*start), _Point(*end), self.trail_brush, 2.0, None)
+
+    def close(self):
+        for bitmap in tuple(self.bitmaps):
+            self.drop(bitmap)
+        for resource in (self.trail_brush, self.target, self.factory):
+            if resource:
+                _com_method(resource, 2, w.UINT)()
+                resource.value = None
+
+
+@lru_cache(maxsize=1)
+def _composition_library():
+    pointer, dimension = c.c_void_p, w.UINT
+    try:
+        library = c.CDLL(str(Path(sys.executable).with_name("UniversalMinimapRaster.dll")))
+        for name, arguments in (
+            ("create", (pointer, dimension, dimension, c.POINTER(pointer), c.POINTER(pointer))),
+            ("resize", (pointer, dimension, dimension)),
+            ("ready", (pointer,)),
+            ("present", (pointer,)),
+            ("close", (pointer,)),
+        ):
+            function = getattr(library, f"minimap_composition_{name}")
+            function.argtypes = arguments
+            function.restype = None if name == "close" else c.c_long
+        return library
+    except (OSError, AttributeError):
+        return None
+
+
+class CompositedMapTarget(HardwareMapTarget):
+    """Submit full driving frames without waiting for a free compositor buffer."""
+
+    def __init__(self, window, size):
+        self.library = _composition_library()
+        if self.library is None:
+            raise OSError("Minimap composition is unavailable")
+        self.composition = c.c_void_p()
+        super().__init__(window, size)
+
+    def create_window_target(self, window, size):
+        result = self.library.minimap_composition_create(window, *size, c.byref(self.composition),
+                                                         c.byref(self.target))
+        _check_d2d(result, "Create composited minimap target")
+
+    def ready(self):
+        result = self.library.minimap_composition_ready(self.composition)
+        _check_d2d(result, "Check minimap compositor")
+        return result == 0
+
+    def begin(self, size, background, *, clear=True):
+        if self.surface_size != size:
+            _check_d2d(self.library.minimap_composition_resize(self.composition, *size),
+                       "Resize composited minimap")
+            self.surface_size = size
+        super().begin(size, background, clear=clear)
+
+    def end(self):
+        _check_d2d(self._end(None, None), "Draw composited minimap")
+        result = self.library.minimap_composition_present(self.composition)
+        _check_d2d(result, "Submit composited minimap")
+        # Occlusion is a normal Present status. Expose and focus recovery redraw it.
+        return result != 1  # S_FALSE means no free buffer.
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            if self.composition:
+                self.library.minimap_composition_close(self.composition)
+                self.composition.value = None
+
+
+class CompatibleMapSurface:
+    """Reusable screen-resolution bitmap in the preview target's resource domain."""
+
+    def __init__(self, parent, size):
+        self.surface_size = size
+        self.bitmap = c.c_void_p()
+        self.target = c.c_void_p()
+        self.matrix = (c.c_float * 6)()
+        self.rectangle = (c.c_float * 4)()
+        create = _com_method(parent.target, 12, c.c_long, c.c_void_p, c.c_void_p, c.c_void_p, w.UINT, c.c_void_p)
+        # The prepared map covers the entire surface with opaque map or background pixels.
+        pixel_format = _PixelFormat(87, 1)
+        _check_d2d(create(None, c.byref(_PixelSize(*size)), c.byref(pixel_format), 0, c.byref(self.target)),
+                   "Create preview backing bitmap")
+        try:
+            self._draw_bitmap = _com_method(self.target, 26, None, c.c_void_p, c.c_void_p, c.c_float, w.UINT,
+                                             c.c_void_p)
+            self._set_transform = _com_method(self.target, 30, None, c.c_void_p)
+            self._push_clip = _com_method(self.target, 45, None, c.c_void_p, w.UINT)
+            self._pop_clip = _com_method(self.target, 46, None)
+            self._clear = _com_method(self.target, 47, None, c.c_void_p)
+            self._begin = _com_method(self.target, 48, None)
+            self._end = _com_method(self.target, 49, c.c_long, c.c_void_p, c.c_void_p)
+            get_bitmap = _com_method(self.target, 57, c.c_long, c.c_void_p)
+            _check_d2d(get_bitmap(c.byref(self.bitmap)), "Get preview backing bitmap")
+        except OSError:
+            self.close()
+            raise
+
+    transform = HardwareMapTarget.transform
+    draw = HardwareMapTarget.draw
+    draw_around = HardwareMapTarget.draw_around
+
+    def compose(self, bitmap, projection, background, clear, atlas, overview, detail_bounds):
+        self._begin()
+        try:
+            if clear:
+                self._clear((c.c_float * 4)(*background))
+            if overview is not None:
+                self.transform(*overview)
+                self.draw_around(atlas, detail_bounds)
+            self.transform(*projection)
+            self.draw(bitmap)
+        finally:
+            _check_d2d(self._end(None, None), "Draw preview backing bitmap")
+
+    def close(self):
+        for resource in (self.bitmap, self.target):
+            if resource:
+                _com_method(resource, 2, w.UINT)()
+                resource.value = None
+
+
+def set_worker_background(background):
     if sys.platform == "win32":
         kernel = c.WinDLL("kernel32", use_last_error=True)
         kernel.GetCurrentThread.restype = w.HANDLE
         kernel.SetThreadPriority.argtypes = (w.HANDLE, c.c_int)
-        kernel.SetThreadPriority(kernel.GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL)
+        kernel.SetThreadPriority(kernel.GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL if background else 0)
+
+
+def lower_worker_priority():
+    set_worker_background(True)
 
 
 def valid_geometry(value):
@@ -239,11 +568,17 @@ class ZoomKeys:
         if self.game_only:
             self.set_activation(bool(self.input_game))
 
-    def set_activation(self, enabled):
-        style = self.get_style(self.top_window, GWL_EXSTYLE)
+    def set_activation(self, enabled, *, window=None):
+        window = self.top_window if window is None else window
+        style = self.get_style(window, GWL_EXSTYLE)
         style = (style | WS_EX_TOOLWINDOW) & ~WS_EX_APPWINDOW
         style = style & ~WS_EX_NOACTIVATE if enabled else style | WS_EX_NOACTIVATE
-        self.set_style(self.top_window, GWL_EXSTYLE, style)
+        self.set_style(window, GWL_EXSTYLE, style)
+
+    def show_passive_notice(self, window):
+        top = self.user32.GetAncestor(window, 2) or window
+        self.set_activation(False, window=top)
+        self.user32.SetWindowPos(top, None, 0, 0, 0, 0, SHOW_WITHOUT_ACTIVATING)
 
     def begin_text_input(self):
         if not self.game_only or self.user32 is None:
@@ -403,13 +738,13 @@ class ZoomKeys:
         self.held = current
 
     def message(self, hwnd, message, wparam, lparam, subclass_id, data):
-        if message == 0x00FF and not self.menu_open and self.game_in_front() and self.key_down(0x32):
+        if message == 0x00FF and not self.menu_open and self.key_down(0x32):
             raw = RawInput()
             size = w.UINT(c.sizeof(raw))
             got = self.user32.GetRawInputData(lparam, 0x10000003, c.byref(raw), c.byref(size), c.sizeof(RawHeader))
             if got == size.value and raw.header.kind == 0 and raw.mouse.buttons & 0x0400:
                 delta = c.c_short(raw.mouse.buttons >> 16).value
-                if delta:
+                if delta and self.game_in_front():
                     self.zoom(1 if delta > 0 else -1)
         return self.controls.DefSubclassProc(hwnd, message, wparam, lparam)
 

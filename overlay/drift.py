@@ -1,19 +1,22 @@
 """Per-level route storage and geometry for the standalone route editor."""
 
+from bisect import bisect_left
 from collections import OrderedDict, defaultdict
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from functools import cached_property
 from hashlib import sha256
 import heapq
-from itertools import groupby
+from itertools import accumulate, chain, groupby, pairwise, starmap
 import json
 import math
+from operator import itemgetter
 import os
 from pathlib import Path
 from re import fullmatch
 from secrets import token_hex
 from tempfile import NamedTemporaryFile
+from threading import Lock
 from time import time_ns
 
 from beamng_data import safe_level
@@ -24,6 +27,8 @@ MAX_ROUTE_TITLE = 80
 MAX_SHARED_ROUTE_TITLE = 120
 MAX_GAP_METRES = 50
 MAX_WAYPOINT_SNAP = 18
+DRIVING_STROKE_CACHE_ENTRIES = 64
+DRIVING_STROKE_CACHE_POINTS = 64_000
 SNAP = 27
 ROAD_COLOR = "#7caeff"
 SAVED_COLOR = "#bb8cff"
@@ -317,32 +322,46 @@ class RoadGraph:
         self.cells = defaultdict(list)
         self.long = []
         welds = defaultdict(list)
+        last_point, last_vertex = None, None
 
         def vertex(p):
-            x, y = (math.floor(v / self.WELD) for v in p[:2])
+            nonlocal last_point, last_vertex
+            # Adjacent segments reuse their shared endpoint without changing
+            # the weld table between the two lookups.
+            if p == last_point:
+                return last_vertex
+            last_point = p
+            x, y = math.floor(p[0] / self.WELD), math.floor(p[1] / self.WELD)
             for ix in range(x - 1, x + 2):
                 for iy in range(y - 1, y + 2):
                     for index in welds.get((ix, iy), ()):
                         other = self.nodes[index]
                         if abs(p[2] - other[2]) < self.WELD_HEIGHT and distance(p, other) < self.WELD:
+                            last_vertex = index
                             return index
             index = len(self.nodes)
             self.nodes.append(p)
             welds[x, y].append(index)
+            last_vertex = index
             return index
 
         source = []
         for road, (points, _) in enumerate(roads):
-            closed = bool(points and points[0][:3] == points[-1][:3])
-            for index, (left, right) in enumerate(zip(points, points[1:])):
-                a, b = tuple(left[:4]), tuple(right[:4])
-                if len(a) != 4 or len(b) != 4 or not valid_point(a[:3]) or not valid_point(b[:3]):
-                    continue
-                length = distance(a, b)
-                if length >= 0.08:
-                    ends = self.WELD / length if not closed else 0.0
-                    source.append((a, b, road, length, ends if index == 0 else 0.0,
-                                   ends if index == len(points) - 2 else 0.0))
+            if len(points) < 2:
+                continue
+            closed = points[0][:3] == points[-1][:3]
+            a = tuple(points[0][:4])
+            valid_a = len(a) == 4 and valid_point(a[:3])
+            for index, right in enumerate(points[1:]):
+                b = tuple(right[:4])
+                valid_b = len(b) == 4 and valid_point(b[:3])
+                if valid_a and valid_b:
+                    length = distance(a, b)
+                    if length >= 0.08:
+                        ends = self.WELD / length if not closed else 0.0
+                        source.append((a, b, road, length, ends if index == 0 else 0.0,
+                                       ends if index == len(points) - 2 else 0.0))
+                a, valid_a = b, valid_b
 
         cuts = self.junctions(source) if not runtime else {}
         endpoints = {}
@@ -414,6 +433,7 @@ class RoadGraph:
         cuts = defaultdict(set)
         indexed = defaultdict(list)
         long = []
+        directions = [(b[0] - a[0], b[1] - a[1]) for a, b, *_ in source]
         for index, (a, b, road, length, before, after) in enumerate(source):
             cells = self.segment_cells(a, b, self.WELD)
             if cells is None:
@@ -424,12 +444,12 @@ class RoadGraph:
                 for cell in cells:
                     candidates.update(indexed[cell])
                     indexed[cell].append(index)
-            dx, dy = b[0] - a[0], b[1] - a[1]
+            dx, dy = directions[index]
             for other in candidates:
                 c, d, other_road, other_length, other_before, other_after = source[other]
                 if road == other_road:
                     continue
-                ex, ey = d[0] - c[0], d[1] - c[1]
+                ex, ey = directions[other]
                 determinant = dx * ey - dy * ex
                 if abs(determinant) < 0.2 * length * other_length:
                     continue  # Near-parallel roads don't cross here.
@@ -557,13 +577,39 @@ class Polyline:
     points: tuple[Point, ...]
 
     @cached_property
+    def xy_bytes(self):
+        from array import array
+
+        xy = chain.from_iterable(map(itemgetter(0, 1), self.points))
+        return memoryview(array("d", xy)).cast("B")
+
+    def _section(self, start, stop):
+        x, y, *_ = zip(*self.points[start:stop])
+        return start, stop, min(x), min(y), max(x), max(y)
+
+    @cached_property
     def sections(self):
-        sections = []
-        for start in range(0, len(self.points) - 1, 64):
-            stop = min(len(self.points), start + 65)
-            x, y, *_ = zip(*self.points[start:stop])
-            sections.append((start, stop, min(x), min(y), max(x), max(y)))
-        return sections
+        count = len(self.points)
+        return [self._section(start, min(count, start + 65)) for start in range(0, count - 1, 64)]
+
+    def preserve_sections(self, previous, prefix, suffix):
+        """Reuse bounds for proven unchanged points on the same section grid."""
+        if "sections" in self.__dict__:
+            return
+        count = len(self.points)
+        shift = count - len(previous.points)
+        reusable = previous.sections
+        result = []
+        for start in range(0, count - 1, 64):
+            stop = min(count, start + 65)
+            if stop <= prefix and reusable[start // 64][1] == stop:
+                result.append(reusable[start // 64])
+            elif start >= count - suffix and shift % 64 == 0:
+                section = reusable[(start - shift) // 64]
+                result.append((start, stop, *section[2:]) if shift else section)
+            else:
+                result.append(self._section(start, stop))
+        self.__dict__["sections"] = result
 
     def visible_ranges(self, bounds):
         if bounds is None:
@@ -603,11 +649,12 @@ class Leg:
         runs = []
         run = []
         guide = self.guide or ()
-        for index, (a, b) in enumerate(zip(guide, guide[1:])):
-            if max(distance(a, self.points[index]), distance(b, self.points[index + 1])) > 0.24:
+        offsets = map(distance, guide, self.points)
+        for index, (start_offset, end_offset) in enumerate(pairwise(offsets)):
+            if max(start_offset, end_offset) > 0.24:
                 if not run:
-                    run.append(a)
-                run.append(b)
+                    run.append(guide[index])
+                run.append(guide[index + 1])
             elif run:
                 runs.append(Polyline(tuple(run)))
                 run = []
@@ -616,6 +663,10 @@ class Leg:
         return tuple(runs)
 
     def visible_guides(self, bounds):
+        for stroke, start, stop in self.visible_guide_ranges(bounds):
+            yield stroke.points[start:stop]
+
+    def visible_guide_ranges(self, bounds):
         if not self.guide:
             return
         if bounds is not None:
@@ -624,7 +675,15 @@ class Leg:
             if west > right or east < left or south > top or north < bottom:
                 return
         for stroke in self.guide_strokes:
-            yield from stroke.visible_lines(bounds)
+            for start, stop in stroke.visible_ranges(bounds):
+                yield stroke, start, stop
+
+
+def route_bounds(sections):
+    bounds = list(sections)
+    if bounds:
+        west, south, east, north = zip(*bounds)
+        return min(west), min(south), max(east), max(north)
 
 
 @dataclass
@@ -641,20 +700,57 @@ class Plan:
         return Polyline(self.line)
 
     @cached_property
+    def driving_bounds(self):
+        if not self.legs:
+            return None
+        if self.line:
+            if len(self.line) == 1:
+                x, y = self.line[0][:2]
+                return x, y, x, y
+            return route_bounds(section[2:] for section in self.centerline.sections)
+        return route_bounds((x, y, x, y) for leg in self.legs for x, y, *_ in leg.points)
+
+    @cached_property
+    def driving_guide_bounds(self):
+        return route_bounds(leg.guide_bounds for leg in self.legs if leg.guide)
+
+    @cached_property
+    def native_guide_geometry(self):
+        from array import array
+
+        points, ranges = bytearray(), array("i")
+        for leg in self.legs:
+            for stroke in leg.guide_strokes:
+                start = len(points) // 16
+                points.extend(stroke.xy_bytes)
+                ranges.extend((start, len(points) // 16))
+        return points, ranges
+
+    @cached_property
     def driving_strokes(self):
-        return OrderedDict()
+        return Lock(), OrderedDict()
 
     def driving_stroke(self, first, last, scale):
         """Reuse the driving view's existing one-pixel spacing at this scale."""
         key = first, last, scale
-        cached = self.driving_strokes
-        if key in cached:
-            cached.move_to_end(key)
-            return cached[key]
+        lock, cached = self.driving_strokes
+        with lock:
+            if key in cached:
+                cached.move_to_end(key)
+                return cached[key]
         stroke = compact_stroke(self.line[first:last], 1 / (scale * scale))
-        cached[key] = stroke
-        if len(cached) > 8:
-            cached.popitem(last=False)
+        if stroke is not None and len(stroke.points) > DRIVING_STROKE_CACHE_POINTS:
+            return stroke
+        with lock:
+            cached[key] = stroke
+            cached.move_to_end(key)
+            # A tightly folded route can intersect the view in dozens of ranges.
+            # Bound both their count and the point references they retain.
+            points = sum(len(item.points) for item in cached.values() if item is not None)
+            while len(cached) > DRIVING_STROKE_CACHE_ENTRIES or points > DRIVING_STROKE_CACHE_POINTS:
+                _, expired = cached.popitem(last=False)
+                if expired is not None:
+                    points -= len(expired.points)
         return stroke
 
 
@@ -676,9 +772,7 @@ def compact_stroke(points, minimum):
 
 
 def sample(points):
-    lengths = [0.0]
-    for a, b in zip(points, points[1:]):
-        lengths.append(lengths[-1] + distance(a, b))
+    lengths = list(accumulate(starmap(distance, pairwise(points)), initial=0.0))
     length = lengths[-1]
     if length < 0.2:
         return [], 0.0
@@ -687,8 +781,7 @@ def sample(points):
     sampled = [points[0]]
     for i in range(1, count):
         d = length * i / count
-        while index < len(points) - 1 and lengths[index] < d:
-            index += 1
+        index = bisect_left(lengths, d, lo=index)
         span = lengths[index] - lengths[index - 1]
         fraction = (d - lengths[index - 1]) / span if span else 0
         sampled.append(interpolate(points[index - 1], points[index], fraction))
