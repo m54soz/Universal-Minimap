@@ -1962,11 +1962,11 @@ class OverlayTests(unittest.TestCase):
             current.mkdir(parents=True)
             with patch.dict(os.environ, {"LOCALAPPDATA": str(root)}):
                 self.assertEqual(find_game(), game)
-                self.assertEqual(default_profile(game), current)
+                self.assertEqual(default_profile(game), current.resolve())
                 (user / "beamng.log").touch()
-                self.assertEqual(default_profile(game), user)
+                self.assertEqual(default_profile(game), user.resolve())
                 (current / "beamng.log").touch()
-                self.assertEqual(default_profile(game), current)
+                self.assertEqual(default_profile(game), current.resolve())
                 (game / "startup.ini").write_text("[filesystem]\nUserPath =\n", encoding="utf-8")
                 self.assertEqual(default_profile(game), launcher / "BeamNG.drive" / "current")
 
@@ -2127,7 +2127,7 @@ class OverlayTests(unittest.TestCase):
             self.assertTrue(damaged.is_dir())
             with patch("install_overlay.can_start_runtime", return_value=True) as check:
                 install(source, destination)
-            check.assert_called_once_with(repaired)
+            check.assert_called_once_with(repaired.resolve())
 
     def test_documents_install_uses_the_current_users_fixed_folder_and_keeps_queues(self):
         with TemporaryDirectory() as directory:
@@ -2160,18 +2160,19 @@ class OverlayTests(unittest.TestCase):
             custom.mkdir()
             args = SimpleNamespace(install_folder=None, relay_sync_folder=None)
             with patch("install_overlay.Path.home", return_value=user):
-                self.assertEqual(detect_sync_folder(args, user, snapshot), user / "Documents" / "universal-minimap" / "relay sync")
+                default = user.resolve() / "Documents" / "universal-minimap" / "relay sync"
+                self.assertEqual(detect_sync_folder(args, user, snapshot), default)
             settings = user / "relay-sync-location.json"
             settings.write_text(json.dumps({"installation": str(custom)}), encoding="utf-8")
-            self.assertEqual(detect_sync_folder(args, user, snapshot), custom / "relay sync")
+            self.assertEqual(detect_sync_folder(args, user, snapshot), custom.resolve() / "relay sync")
             launcher = user / "new install"
             launcher.mkdir()
             (launcher / "Start Universal Minimap.cmd").touch()
-            self.assertEqual(detect_sync_folder(args, user, launcher), launcher / "relay sync")
+            self.assertEqual(detect_sync_folder(args, user, launcher), launcher.resolve() / "relay sync")
             args.install_folder = launcher
-            self.assertEqual(detect_sync_folder(args, user, snapshot), launcher / "relay sync")
+            self.assertEqual(detect_sync_folder(args, user, snapshot), launcher.resolve() / "relay sync")
             args.relay_sync_folder = user / "manual override"
-            self.assertEqual(detect_sync_folder(args, user, snapshot), args.relay_sync_folder)
+            self.assertEqual(detect_sync_folder(args, user, snapshot), args.relay_sync_folder.resolve())
 
     def test_linked_account_is_saved_with_dpapi_and_replaces_nickname_attribution(self):
         account = RelayAccount(f"rml1_{'b' * 32}_{'a' * 64}", "driver@example.test", "c" * 32, "Drift Pilot")
