@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "app": {
+    "core": "d63bf43c17ff6882ca4653a23659456f7e8512a340aad3903460cdd46a690188",
+    "version": 2026121315,
+    "size": 180893,
+    "sha256": "ff587e6fdfec2073004933cf987c2e3811138dfb00553fb3f18ae7fcf2572ed0"
+  }
+}
