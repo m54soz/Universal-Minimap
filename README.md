@@ -31,7 +31,9 @@ The [legacy HUD app](LEGACY-HUD.md) installs inside BeamNG as a mod. Its drift e
 
 ## Updates and issues
 
-Open **Updates** in the minimap to check for a compatible app update. Routine app builds use the separate Windows update feed. A numbered Setup release is issued when the installer, Windows runtime, or required setup files change. Install the current Setup once to move an older installation onto the new update feed. The [issue tracker](https://github.com/m54soz/Universal-Minimap/issues) lists confirmed problems and work in progress.
+Open **Updates** in the minimap to check for a compatible app update. Routine app builds use the separate Windows update feed. A numbered Setup release is issued when the installer, Windows runtime, or required setup files change. Install the current Setup once to move an older installation onto the new update feed.
+
+[Changelog](CHANGELOG.md) · [GitHub Actions](https://github.com/m54soz/Universal-Minimap/actions) · [Known issues](https://github.com/m54soz/Universal-Minimap/issues)
 
 ## Build from source
 
