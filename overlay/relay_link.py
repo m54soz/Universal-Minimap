@@ -7,7 +7,7 @@ from http.client import HTTPException, HTTPSConnection
 import json
 import math
 from queue import Empty, SimpleQueue
-from re import fullmatch
+from re import escape, fullmatch
 from secrets import token_hex
 from threading import Event
 from time import monotonic
@@ -26,17 +26,29 @@ VERIFY_URL = f"https://{RELAY_HOST}/minimap/link"
 NICKNAME_URL = f"https://{RELAY_HOST}/account/nickname"
 SCOPES = {"routes.read", "routes.write", "maps.read", "maps.write"}
 PRESENCE = "/api/minimap-presence/heartbeat"
-FRIENDS = "/api/minimap-friends"
-LOCATION = FRIENDS + "/location"
-LOCATIONS = FRIENDS + "/locations"
+LIVE = "/api/minimap-live"
+PLAYERS = LIVE + "/players"
+LIVE_HEARTBEAT = LIVE + "/heartbeat"
+LIVE_CLEAR = LIVE + "/clear"
 OFFLINE_NOTICE = "Offline mode sends an anonymous usage signal when Relay is reachable."
+LIVE_NOTICE = "Online players on your map can see your nickname and in-game position."
 
 
 class LinkError(ValueError):
-    def __init__(self, message, retry_after=None, *, status=None):
+    def __init__(self, message, retry_after=None, *, status=None, verification_uri=None):
         super().__init__(message)
         self.retry_after = retry_after
         self.status = status
+        self.verification_uri = verification_uri
+
+
+def online_review_url(payload):
+    if isinstance(payload, dict) and payload.get("code") == "live_access_required":
+        uri = payload.get("verification_uri")
+        if isinstance(uri, str) and fullmatch(
+                rf"https://{escape(RELAY_HOST)}/minimap/connections[?]live=[a-f0-9]{{32}}", uri):
+            return uri
+    return None
 
 
 def request_live(path, *, token=None, body=None, query=None):
@@ -52,10 +64,17 @@ def request_live(path, *, token=None, body=None, query=None):
             response = connection.getresponse()
             if response.status == 429:
                 raise LinkError("Relay asked the minimap to wait.", max(5, retry_delay(response)), status=429)
+            if response.status == 403:
+                raw = response.read(4097)
+                try:
+                    uri = online_review_url(json.loads(raw)) if len(raw) <= 4096 else None
+                except ValueError:
+                    uri = None
+                raise LinkError("Review the Online connection on Relay." if uri else "Relay denied live access.",
+                                status=403, verification_uri=uri)
             if response.status != 200:
-                message = {401: "Link your Relay account again.", 404: "Relay could not find that friend or feature.",
-                           409: "This request changed. Refresh friends and try again."}.get(
-                               response.status, "Relay live services are unavailable.")
+                message = {401: "Link your Relay account again.", 409: "The live player session changed."}.get(
+                    response.status, "Relay live services are unavailable.")
                 raise LinkError(message, status=response.status)
             raw = response.read(96 * 1024 + 1)
         payload = json.loads(raw) if len(raw) <= 96 * 1024 else None
@@ -68,109 +87,96 @@ def request_live(path, *, token=None, body=None, query=None):
     raise LinkError("Relay returned an invalid live response.")
 
 
-def friend_code(value):
-    return isinstance(value, str) and fullmatch(r"[a-f0-9]{32}", value) is not None
-
-
-def friend_rows(payload, field):
-    rows = payload.get(field)
-    if not isinstance(rows, list) or len(rows) > 250:
-        raise LinkError("Relay returned an invalid friends list.")
-    result = []
-    for row in rows:
-        if not isinstance(row, dict):
-            continue
-        code, name = row.get("friend_code"), row.get("nickname")
-        if friend_code(code) and isinstance(name, str) and 0 < len(name) <= 80 and name.isprintable():
-            result.append((code, name, row))
-    return result
-
-
-def live_locations(payload):
+def live_positions(payload):
+    players = payload.get("players")
+    if not isinstance(players, list) or len(players) > 250:
+        raise LinkError("Relay returned an invalid player list.")
     points = []
-    for code, name, row in friend_rows(payload, "locations"):
-        x, y = row.get("x"), row.get("y")
-        if all(type(value) in (int, float) and abs(value) <= 1e8 for value in (x, y)):
-            points.append((code, name, x, y))
+    for player in players:
+        if not isinstance(player, dict):
+            continue
+        key, name = player.get("player_id"), player.get("nickname")
+        if not isinstance(key, str) or not fullmatch(r"[a-f0-9]{32}", key):
+            continue
+        if not isinstance(name, str) or not name.isprintable() or len(name) > 80:
+            continue
+        if fullmatch(r"(?i:guest)[ _-]?[0-9]{6,}", name.strip()):
+            name = "Guest"
+        x, y = player.get("x"), player.get("y")
+        if all(type(value) in (int, float) and abs(value) <= 1_000_000 for value in (x, y)):
+            points.append((key, name, x, y))
     return tuple(points)
 
 
-def exchange_locations(token, session, scope, pose, stopped=None):
-    issue = None
-    if session and pose and not (stopped and stopped.is_set()):
-        level, fingerprint = scope
-        try:
-            payload = {"action": "update", "session_id": session, "map_id": level, "fingerprint": fingerprint,
-                       "x": round(pose.x, 2), "y": round(pose.y, 2), "heading": round(math.degrees(pose.heading) % 360, 3) % 360}
-            request_live(LOCATION, token=token, body=payload)
-        except LinkError as error:
-            if error.status not in (401, 409):
-                raise
-            issue = str(error)
-    query = {"map": scope[0]}
-    if scope[1]:
-        query["fingerprint"] = scope[1]
-    try:
-        return live_locations(request_live(LOCATIONS, token=token, query=query)), issue
-    except LinkError:
-        if issue is not None:
-            return (), issue
-        raise
+def exchange_locations(token, scope, pose, session, stopped, authorized):
+    if stopped.is_set():
+        return (), False
+    level, fingerprint = scope
+    query = {"map": level}
+    if fingerprint:
+        query["fingerprint"] = fingerprint
+    if not authorized:
+        # Check the policy before the first upload. Relay only returns players after a matching heartbeat.
+        live_positions(request_live(PLAYERS, token=token, query=query))
+        if stopped.is_set():
+            return (), False
+    payload = {"session_id": session, "map_id": level, "fingerprint": fingerprint,
+               "x": round(pose.x, 2), "y": round(pose.y, 2), "heading": round(math.degrees(pose.heading) % 360, 3) % 360}
+    if request_live(LIVE_HEARTBEAT, token=token, body=payload).get("ok") is not True:
+        raise LinkError("Relay did not confirm the live position.")
+    return live_positions(request_live(PLAYERS, token=token, query=query)), True
 
 
 class RelayLive:
-    """Track presence independently of map sync and publish positions only after consent."""
+    """Maintain expiring positions for linked online players on the same map version."""
 
     def __init__(self):
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="relay-live")
         self.presence_id = token_hex(16)
         self.token = self.scope = self.pose = None
-        self.sharing = self.enable_job = self.list_job = self.presence_job = None
-        self.stopped = None
-        self.next_presence = self.next_location = 0
+        self.session = self.stopped = self.list_job = self.presence_job = None
+        self.generation = self.next_presence = self.next_location = 0
         self.locations = ()
         self.locations_until = 0
-        self.status = ""
+        self.review_uri = None
+        self.authorized = self.published = False
 
     def account_changed(self, account, online):
         token = account.token if account and online else None
         if self.token != token:
-            self.stop_sharing()
+            self.clear_position()
+            if self.list_job:
+                self.list_job[2].cancel()
             self.token = token
+            self.authorized = False
+            self.review_uri = None
             self.presence_id = token_hex(16)
             self.locations = ()
+            self.generation += 1
             self.next_presence = self.next_location = 0
 
     def set_map(self, scope, pose):
-        if scope != self.scope:
-            self.stop_sharing()
+        if scope != self.scope or (pose is None and self.pose is not None):
+            self.clear_position()
+            if self.list_job:
+                self.list_job[2].cancel()
             self.scope = scope
             self.locations = ()
+            self.generation += 1
             self.next_location = 0
         self.pose = pose
 
-    def start_sharing(self):
-        if not self.token or not self.scope or not self.pose or self.sharing:
-            return
-        self.status = "Enabling location sharing…"
-        self.sharing = token_hex(16)
-        self.stopped = Event()
-        body = {"action": "enable", "session_id": self.sharing}
-        self.enable_job = self.worker.submit(request_live, LOCATION, token=self.token, body=body)
-
-    def stop_sharing(self):
-        if self.sharing:
+    def clear_position(self):
+        if self.session:
             self.stopped.set()
-            if self.enable_job:
-                self.enable_job.cancel()
-            body = {"action": "clear", "session_id": self.sharing}
-            self.worker.submit(request_live, LOCATION, token=self.token, body=body)
-            self.sharing = self.enable_job = self.stopped = None
-            self.status = "Location sharing is off."
+            self.worker.submit(request_live, LIVE_CLEAR, token=self.token, body={"session_id": self.session})
+            self.session = self.stopped = None
+        self.published = False
 
     def tick(self, now):
-        if self.locations and now >= self.locations_until:
+        if now >= self.locations_until:
             self.locations = ()
+            self.published = False
         if self.presence_job and self.presence_job.done():
             try:
                 self.presence_job.result()
@@ -181,168 +187,42 @@ class RelayLive:
             self.next_presence = now + 30
             body = {"session_id": self.presence_id, "mode": "linked" if self.token else "offline"}
             self.presence_job = self.worker.submit(request_live, PRESENCE, token=self.token, body=body)
-        if self.enable_job and self.enable_job.done():
-            try:
-                if self.enable_job.result().get("ok") is not True:
-                    raise LinkError("Relay did not enable location sharing.")
-            except LinkError as error:
-                self.stop_sharing()
-                self.status = str(error)
-            else:
-                self.next_location = 0
-                self.status = "Sharing with accepted friends on this map."
-            self.enable_job = None
-        if self.list_job and self.list_job[3].done():
-            token, scope, sharing, job = self.list_job
+        if self.list_job and self.list_job[2].done():
+            generation, session, job = self.list_job
             self.list_job = None
-            if self.token == token and self.scope == scope:
-                try:
-                    self.locations, issue = job.result()
-                    self.locations_until = now + 12
-                    if issue and sharing == self.sharing:
-                        self.stop_sharing()
-                        self.status = issue
-                except LinkError as error:
-                    self.locations = ()
-                    self.next_location = max(self.next_location, now + (error.retry_after or 5))
-        if self.token and self.scope and self.list_job is None and now >= self.next_location and not self.enable_job:
+            if self.generation == generation:
+                self.apply_locations(now, session, job)
+        if self.token and self.scope and self.pose and self.list_job is None and now >= self.next_location:
             self.next_location = now + 5
-            if self.sharing and not self.pose:
-                self.stop_sharing()
-            job = self.worker.submit(exchange_locations, self.token, self.sharing, self.scope, self.pose, self.stopped)
-            self.list_job = self.token, self.scope, self.sharing, job
+            if self.session is None:
+                self.session = token_hex(16)
+                self.stopped = Event()
+            job = self.worker.submit(exchange_locations, self.token, self.scope, self.pose,
+                                     self.session, self.stopped, self.authorized)
+            self.list_job = self.generation, self.session, job
 
-    def close(self):
-        self.stop_sharing()
-        self.worker.shutdown(wait=False)
-
-
-class FriendWindow:
-    SECTIONS = {"friends": "Friend", "incoming": "Incoming", "outgoing": "Outgoing", "blocked": "Blocked"}
-    ACTIONS = {"friends": ("Remove", "Block"), "incoming": ("Accept", "Decline", "Block"),
-               "outgoing": ("Cancel request",), "blocked": ("Unblock",)}
-
-    def __init__(self, overlay):
-        self.overlay, self.live = overlay, overlay.relay_live
-        self.token = self.live.token
-        self.job = self.timer = None
-        self.rows = []
-        self.account_code = ""
-        self.window = tk.Toplevel(overlay.root)
-        self.window.title("Relay friends")
-        self.window.configure(bg=theme.PANEL, padx=14, pady=12)
-        self.window.protocol("WM_DELETE_WINDOW", self.close)
-        header = tk.Frame(self.window, bg=theme.PANEL)
-        header.pack(fill="x")
-        self.copy = overlay.button(header, "Copy my friend code", self.copy_code)
-        self.copy.configure(state="disabled")
-        self.copy.pack(side="left")
-        self.share = overlay.button(header, "Share my location", self.toggle_sharing)
-        self.share.pack(side="left", padx=6)
-        tooltip(self.share, "Share your current vehicle position with accepted Relay friends on this map.")
-        overlay.button(header, "Refresh", self.refresh).pack(side="right")
-        request = tk.Frame(self.window, bg=theme.PANEL)
-        request.pack(fill="x", pady=8)
-        tk.Label(request, text="Friend code", bg=theme.PANEL, fg=theme.TEXT).pack(side="left", padx=(0, 5))
-        self.code = theme.entry(request, width=33)
-        self.code.pack(side="left", fill="x", expand=True)
-        self.code.bind("<Return>", lambda _event: self.send_request())
-        overlay.button(request, "Send request", self.send_request).pack(side="right", padx=(5, 0))
-        self.list = tk.Listbox(self.window, width=50, height=10, bg=theme.BG, fg=theme.TEXT,
-                               selectbackground=theme.SELECTION, exportselection=False)
-        self.list.pack(fill="both", expand=True)
-        self.list.bind("<<ListboxSelect>>", lambda _event: self.show_actions())
-        self.actions = tk.Frame(self.window, bg=theme.PANEL)
-        self.actions.pack(fill="x", pady=(6, 0))
-        self.message = tk.Label(self.window, bg=theme.PANEL, fg=theme.MUTED, anchor="w")
-        self.message.pack(fill="x")
-        self.share_message = tk.Label(self.window, bg=theme.PANEL, fg=theme.MUTED, anchor="w")
-        self.share_message.pack(fill="x")
-        self.refresh()
-        self.check_job()
-
-    def close(self):
-        if self.timer is not None:
-            self.window.after_cancel(self.timer)
-        self.overlay.friend_window = None
-        self.window.destroy()
-
-    def copy_code(self):
-        if self.account_code:
-            self.window.clipboard_clear()
-            self.window.clipboard_append(self.account_code)
-            self.message.configure(text="Friend code copied.")
-
-    def toggle_sharing(self):
-        if self.live.sharing:
-            self.live.stop_sharing()
+    def apply_locations(self, now, session, job):
+        try:
+            self.locations, published = job.result()
+        except LinkError as error:
+            self.locations = ()
+            self.published = False
+            if error.verification_uri:
+                self.review_uri = error.verification_uri
+            if error.status in (401, 403):
+                self.authorized = False
+            self.next_location = max(self.next_location, now + (error.retry_after or (15 if self.review_uri else 5)))
+            if error.status == 409 and session == self.session:
+                self.clear_position()
         else:
-            self.live.start_sharing()
+            self.authorized = published
+            self.published = published and session == self.session
+            self.locations_until = now + 12
+            self.review_uri = None
 
-    def send_request(self):
-        code = self.code.get().strip()
-        if not friend_code(code) or code == self.account_code:
-            self.message.configure(text="Paste another user’s 32-character Relay friend code.")
-            return
-        self.act("request", code)
-
-    def act(self, action, code):
-        if self.job is None:
-            body = {"action": action, "friend_code": code}
-            self.job = "action", self.live.worker.submit(request_live, FRIENDS, token=self.token, body=body)
-            self.message.configure(text="Updating friends…")
-
-    def refresh(self):
-        if self.job is None:
-            self.job = "list", self.live.worker.submit(request_live, FRIENDS, token=self.token)
-            self.message.configure(text="Loading Relay friends…")
-
-    def check_job(self):
-        if self.token != self.live.token:
-            self.close()
-            return
-        self.share.configure(text="Stop sharing" if self.live.sharing else "Share my location",
-                             state="normal" if self.live.sharing or (self.live.scope and self.live.pose) else "disabled")
-        self.share_message.configure(text=self.live.status or "Location sharing starts off.")
-        if self.job and self.job[1].done():
-            kind, job = self.job
-            self.job = None
-            try:
-                result = job.result()
-                if kind == "list":
-                    self.show_friends(result)
-                elif result.get("ok") is True:
-                    self.code.delete(0, "end")
-                    self.refresh()
-                else:
-                    raise LinkError("Relay did not confirm the change.")
-            except LinkError as error:
-                self.message.configure(text=str(error))
-        self.timer = self.window.after(150, self.check_job)
-
-    def show_friends(self, result):
-        rows = [(section, code, name) for section in self.SECTIONS for code, name, _ in friend_rows(result, section)]
-        self.rows = rows
-        self.list.delete(0, "end")
-        for section, _, name in rows:
-            self.list.insert("end", f"{self.SECTIONS[section]} · {name}")
-        code = result.get("friend_code")
-        self.account_code = code if friend_code(code) else ""
-        self.copy.configure(state="normal" if self.account_code else "disabled")
-        self.message.configure(text="" if rows else "Share your code to add a friend.")
-        self.show_actions()
-
-    def show_actions(self):
-        for button in self.actions.winfo_children():
-            button.destroy()
-        selected = self.list.curselection()
-        if selected:
-            section, code, _ = self.rows[selected[0]]
-            for label in self.ACTIONS[section]:
-                action = "remove" if label in ("Decline", "Cancel request") else label.lower()
-                self.overlay.button(self.actions, label, lambda action=action: self.act(action, code)).pack(
-                    side="left", padx=(0, 4))
-
+    def close(self):
+        self.clear_position()
+        self.worker.shutdown(wait=False)
 
 @dataclass(frozen=True)
 class DeviceLink:
@@ -510,8 +390,8 @@ class LinkWindow:
         tk.Frame(card, width=30, height=2, bg=theme.ACCENT).pack(anchor="w", pady=(0, 10))
         tk.Label(card, text="Relay account", anchor="w", bg=theme.SURFACE, fg=theme.TEXT,
                  font=(theme.FONT, 19, "bold")).pack(fill="x")
-        self.description = tk.Label(card, text="Link Relay and fetch an upload key to use online features.\n"
-                                    + OFFLINE_NOTICE,
+        self.description = tk.Label(card, text="Link Relay and fetch an upload key to go online.\n"
+                                    + LIVE_NOTICE + "\n" + OFFLINE_NOTICE,
                                     bg=theme.SURFACE, fg=theme.MUTED, anchor="w", justify="left", wraplength=365,
                                     font=(theme.FONT, 10))
         self.description.pack(fill="x", pady=(4, 16))
@@ -529,7 +409,7 @@ class LinkWindow:
                                  "Get this install’s private key. It enables sharing and downloading Relay maps and routes.",
                                  role="primary")
         self.online = self.button(self.actions, "Open minimap" if startup else "Go online", self.go_online,
-                                  "Enable Relay map and route sync with the saved upload key.", role="primary")
+                                  "Enable Relay sync and live player markers with the saved upload key.", role="primary")
         self.offline = self.button(self.actions, "Use offline mode", self.go_offline,
                                    "Use local maps and routes. An anonymous usage signal can reach Relay.")
         self.offline.pack(side="right")
@@ -580,7 +460,7 @@ class LinkWindow:
             self.online.pack(side="left")
         if self.account:
             notice = "Upload key saved." if self.key else "Fetch an upload key to unlock online features."
-            self.description.configure(text=notice + "\n" + OFFLINE_NOTICE)
+            self.description.configure(text=notice + "\n" + LIVE_NOTICE + "\n" + OFFLINE_NOTICE)
 
     def start(self):
         if self.job:

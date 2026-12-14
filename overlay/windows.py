@@ -33,6 +33,106 @@ OVERLAY_TITLE = "Universal Minimap Overlay"
 THREAD_PRIORITY_BELOW_NORMAL = -1
 
 
+class _Blend(c.Structure):
+    _fields_ = [("operation", w.BYTE), ("flags", w.BYTE), ("opacity", w.BYTE), ("alpha", w.BYTE)]
+
+
+class _DibHeader(c.Structure):
+    _fields_ = [("size", w.DWORD), ("width", w.LONG), ("height", w.LONG),
+                ("planes", w.WORD), ("bits", w.WORD), ("compression", w.DWORD),
+                ("image_size", w.DWORD), ("x_resolution", w.LONG), ("y_resolution", w.LONG),
+                ("colors", w.DWORD), ("important_colors", w.DWORD)]
+
+
+class MapMarkerLayer:
+    """An input-transparent child of the canvas for a single batched marker image."""
+
+    def __init__(self, canvas):
+        self.user32 = c.WinDLL("user32", use_last_error=True)
+        self.gdi = c.WinDLL("gdi32", use_last_error=True)
+        create = self.user32.CreateWindowExW
+        create.argtypes = (w.DWORD, w.LPCWSTR, w.LPCWSTR, w.DWORD, c.c_int, c.c_int, c.c_int, c.c_int,
+                           w.HWND, w.HMENU, w.HINSTANCE, w.LPVOID)
+        create.restype = w.HWND
+        self.window = create(0x00080020, "Static", None, 0x40000000, 0, 0, 0, 0,
+                             canvas.winfo_id(), None, None, None)
+        if not self.window:
+            raise c.WinError(c.get_last_error())
+        self.user32.DestroyWindow.argtypes = (w.HWND,)
+        self.user32.ShowWindow.argtypes = (w.HWND, c.c_int)
+        self.user32.SetWindowPos.argtypes = (w.HWND, w.HWND, c.c_int, c.c_int, c.c_int, c.c_int, w.UINT)
+        self.user32.UpdateLayeredWindow.argtypes = (w.HWND, w.HDC, c.POINTER(w.POINT), c.POINTER(w.SIZE),
+                                                   w.HDC, c.POINTER(w.POINT), w.DWORD, c.POINTER(_Blend), w.DWORD)
+        self.gdi.CreateCompatibleDC.argtypes = (w.HDC,)
+        self.gdi.CreateCompatibleDC.restype = w.HDC
+        self.gdi.CreateDIBSection.argtypes = (w.HDC, c.POINTER(_DibHeader), w.UINT, c.POINTER(c.c_void_p),
+                                             w.HANDLE, w.DWORD)
+        self.gdi.CreateDIBSection.restype = w.HBITMAP
+        self.gdi.SelectObject.argtypes = (w.HDC, w.HANDLE)
+        self.gdi.SelectObject.restype = w.HANDLE
+        self.gdi.DeleteObject.argtypes = (w.HANDLE,)
+        self.gdi.DeleteDC.argtypes = (w.HDC,)
+        self.dc = self.gdi.CreateCompatibleDC(None)
+        self.bitmap = self.previous = None
+        self.bits = c.c_void_p()
+        self.size = self.position = None
+        self.image = None
+        self.visible = False
+        if not self.dc:
+            self.close()
+            raise c.WinError(c.get_last_error())
+
+    def release_bitmap(self):
+        if self.bitmap:
+            self.image = None
+            self.gdi.SelectObject(self.dc, self.previous)
+            self.gdi.DeleteObject(self.bitmap)
+            self.bitmap = self.previous = None
+
+    def backing(self, size):
+        from PIL import Image
+
+        width, height = size
+        size_bytes = width * height * 4
+        if size != self.size:
+            self.release_bitmap()
+            header = _DibHeader(c.sizeof(_DibHeader), width, -height, 1, 32)
+            self.bitmap = self.gdi.CreateDIBSection(self.dc, c.byref(header), 0, c.byref(self.bits), None, 0)
+            if not self.bitmap:
+                raise c.WinError(c.get_last_error())
+            self.previous = self.gdi.SelectObject(self.dc, self.bitmap)
+            self.size = size
+            pixels = (c.c_ubyte * size_bytes).from_address(self.bits.value)
+            self.image = Image.frombuffer("RGBA", size, pixels, "raw", "RGBA", 0, 1)
+            # The DIB is owned by this layer. Draw directly into its writable buffer.
+            self.image.readonly = 0
+        c.memset(self.bits, 0, size_bytes)
+        return self.image
+
+    def present(self, position):
+        size, origin, blend = w.SIZE(*self.size), w.POINT(0, 0), _Blend(0, 0, 255, 1)
+        if not self.user32.UpdateLayeredWindow(self.window, None, None, c.byref(size), self.dc,
+                                                c.byref(origin), 0, c.byref(blend), 2):
+            raise c.WinError(c.get_last_error())
+        if self.position != position or not self.visible:
+            if not self.user32.SetWindowPos(self.window, None, *position, 0, 0, 0x0251):
+                raise c.WinError(c.get_last_error())
+            self.position = position
+        self.visible = True
+
+    def hide(self):
+        if self.visible:
+            self.user32.ShowWindow(self.window, SW_HIDE)
+            self.visible = False
+
+    def close(self):
+        self.release_bitmap()
+        if self.dc:
+            self.gdi.DeleteDC(self.dc)
+            self.dc = None
+        self.user32.DestroyWindow(self.window)
+
+
 class PresentationTimer:
     """Request finer Tk timer wakeups only while the minimap is presenting motion."""
 

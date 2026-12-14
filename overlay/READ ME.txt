@@ -34,8 +34,9 @@ FIRST USE
    waypoints at bends and along your chosen branch, and click Save. With Relay
    online, use Find routes to browse shared routes for the current map.
 4. Open Teleports in Preview to save a named road location and return to it in
-   single-player. Open Friends to add people by code and choose whether to
-   share your position with accepted friends on the same map version.
+   single-player. In Online mode, players on the same map version can see
+   each other’s nickname and vehicle position. If Review Online appears,
+   open it and approve the updated connection once.
 
 If movement is missing in BeamMP, try a stock map in single-player first.
 Choose Use offline mode in the minimap if you only want to test the map.

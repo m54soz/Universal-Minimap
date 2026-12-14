@@ -13,6 +13,17 @@ Record fixes, testing and outstanding issues here between uploads. Move the veri
 - Tested waking the map on fresh MotionSim packets, skipping duplicate paints, and coalescing high-rate telemetry. The two-CPU 60 Hz replay cut p95 packet-to-submission time from 17.15 to 3.05 ms at 101–119 mph. A lower cap reduced CPU use at 200 Hz but delayed some turns, so it was set aside.
 - Compared the candidate with build `2026121315` on the same live BeamMP runway maneuver at 35–58 mph with an active 23,997-point route. The longest observed map change gap fell from 25.03 to 16.69 ms, which tracked capture cadence in both runs. Estimated expired forecasts fell from one to zero. Both runs kept every sampled road and route state at full detail. The candidate passed 228 Windows tests and still needs higher-speed live validation. [Motion forecast issue](https://github.com/m54soz/Universal-Minimap/issues/3)
 
+## 2026121402
+
+**Windows app update.** Linked Online players automatically see one another’s vehicles on matching map versions. Players on older device links can choose **Review Online** when prompted and approve the updated connection once. The Friends panel, friend codes, and location switch have been removed. Offline mode continues to use its anonymous session signal.
+
+- Numbered guest names display as **Guest**. Markers are drawn first, and labels are placed only in clear space. The HUD uses a single input-transparent drawing surface for all player markers.
+- Long waypoint edits run outside the preview’s window thread. Removing an interior waypoint reuses the existing route geometry, including its drift guide.
+- A two-core replay of recorded BeamMP motion at 35–104 mph with a 24,001-point route kept the 95th-percentile displayed-frame interval at 16.67 ms with 0, 32 and 250 player markers. All 25 scored map states kept full road and route detail in each run. Marker drawing at 250 fell from 17.82 to 5.15 ms at p95. The busiest tested 1,640 × 900 preview drew the same number of markers in 10.13 ms at p95.
+- Removing an interior pin from the 24,001-point fixture dropped from 8.06 to 0.04 ms at p95. Inserting a pin took 10.56 ms on the worker. Saved teleport writes took 8.78 ms at p95, and the idle session timer took under 0.001 ms. Teleport command timing used a local MCP fixture.
+
+232 Windows overlay tests, 90 legacy HUD tests, and the released launcher’s upgrade staging passed. A read-only production check confirmed Relay’s one-time review prompt for an older link.
+
 ## 2026121401
 
 **Windows app update.** Insert or remove a selected waypoint in the large route editor. Insertion replans the selected section. Removing a pin preserves the remaining path and waypoint order. Save named teleport destinations in the map preview and return to them with BeamNG's single-player MCP tools.

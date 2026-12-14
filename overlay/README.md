@@ -42,10 +42,10 @@ On first launch, choose **Use offline mode** for installed maps, previously cach
 
 To go online, select **Link Relay account**, sign in if needed, and approve the matching code in your browser. Set a Relay nickname if prompted. Click **Fetch upload key** to unlock all online features. The minimap saves the key privately in Windows and remembers it for later launches. Relay uses your nickname for uploads, edits and displayed ownership.
 
-## Saved teleports and friends
+## Saved teleports and live players
 
 - Open **Preview → Teleports → New teleport**, click a road, enter a name and select **Save**. Choose the name under **Saved teleports** to move your vehicle there in single-player. Enable BeamNG’s MCP server to use a saved destination. Teleports are stored locally for the loaded map.
-- With Relay online, open **Preview → Friends**. Exchange friend codes privately, send a request and have the other player accept it. Use **Share my location** to show your current in-game position to accepted friends on the matching map version. **Stop sharing** ends the updates. Sharing starts off each time the app launches and resets when you change maps. Relay keeps the latest point briefly so it can be shown on the driving HUD and the large preview.
+- In linked Online mode, live player markers display automatically on the driving HUD and the large preview. Relay shares your nickname and in-game vehicle position with other linked users on the same map version. Numbered guest names appear as **Guest**. The minimap omits a name if it would cover a marker or another name. Previously linked installs may show **Review Online**. Approve the updated connection once on Relay. The same device stays linked and markers appear automatically when driving. Relay keeps only the latest live point, which expires within 25 seconds after the last update. General Offline mode keeps in-game positions local.
 
 In online mode, stock maps with usable authored roads are shared automatically. The minimap can also share a map downloaded and loaded through an active BeamMP session when it can resolve the server’s display name. Relay receives that name with the generated map geometry and exact map version. Mods found only on this PC remain local. From the install folder, run `"Start Universal Minimap.cmd" --archive-installed-maps` to scan and share eligible stock maps without opening them in BeamNG.
 

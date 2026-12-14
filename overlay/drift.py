@@ -975,6 +975,8 @@ def remove_waypoint(route, preview, index, graph):
         return edited, plan_route(edited, graph)
     kept = [vertex for slot, vertex in enumerate(preview.vertices) if slot != index]
     first, last = kept[0], kept[-1]
+    if first == 0 and (loop or (not route.loop and last == len(preview.line) - 1)):
+        return edited, replace(preview, waypoints=[preview.line[vertex] for vertex in kept], vertices=tuple(kept))
     if loop:
         line = (*preview.line[first:], *preview.line[1:first + 1])
     else:

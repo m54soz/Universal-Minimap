@@ -22,7 +22,7 @@ Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minim
 - Single-player road chevrons, **Go to start**, and named **Teleports** through BeamNG's optional MCP server. Choose route arrows, drift-line arrows or both.
 - Local use in **Use offline mode**. Link Relay and fetch an upload key for the shared route and map libraries. You can browse, preview and save routes for other maps, and edit them when the required map data is available.
 - Automatic sync for eligible stock maps and maps from a recognized live BeamMP server. Disk-only mods remain local. Routes and map uploads queue locally during outages.
-- Add Relay friends by code. You can choose to share your vehicle position with accepted friends on the same map version. Relay shows admins active session counts and linked nicknames. Offline sessions send an anonymous usage signal.
+- Live player markers appear automatically for linked Online users on the same map version. Older links can use **Review Online** to approve the updated connection once. Relay shows admins active session counts and linked nicknames. Offline sessions send an anonymous usage signal.
 
 Minimap preferences, route saves, caches and account credentials live in the user's local profile. Windows protects the saved account credentials. The source and installer contain no user saves or keys.
 

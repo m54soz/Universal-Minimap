@@ -3,18 +3,20 @@
 from collections import OrderedDict, deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import chain, pairwise
 import math
 import sys
 from threading import Event
 from time import perf_counter
 import tkinter as tk
+from PIL import Image, ImageColor, ImageDraw, ImageTk
 
 from drift import MAX_WAYPOINT_SNAP, TeleportStore
 from native_raster import pack_pixels
 from relay_catalog import map_label
 from tooltips import tooltip
-from windows import PresentationTimer, ZoomKeys, set_worker_background
+from windows import MapMarkerLayer, PresentationTimer, ZoomKeys, set_worker_background
 from preview_composition import RetainedPreviewTarget
 import ui_theme as theme
 
@@ -39,39 +41,176 @@ def fitted_view(points):
     return ((west + east) / 2, (south + north) / 2), max(20, max(east - west, north - south) * 0.62)
 
 
-class FriendPins:
-    """Keep friend markers above either the Tk or DirectComposition map."""
+class MarkerBoxes:
+    def __init__(self):
+        self.cells = {}
+
+    @staticmethod
+    def cells_for(box):
+        left, top, right, bottom = box
+        for x in range(left // 16, (right - 1) // 16 + 1):
+            for y in range(top // 16, (bottom - 1) // 16 + 1):
+                yield x, y
+
+    def add(self, box):
+        for cell in self.cells_for(box):
+            self.cells.setdefault(cell, []).append(box)
+
+    def free(self, box):
+        left, top, right, bottom = box
+        return not any(a < right and c > left and b < bottom and d > top
+                       for cell in self.cells_for(box) for a, b, c, d in self.cells.get(cell, ()))
+
+
+@lru_cache(maxsize=6)
+def marker_color(color, native=False):
+    return (*reversed(ImageColor.getrgb(color)), 255) if native else color
+
+
+@lru_cache(maxsize=640)
+def marker_name_image(name, native=False):
+    from render import map_font
+
+    text = name if len(name) <= 20 else name[:19] + "…"
+    font = map_font()
+    height = 16
+    width = min(182, math.ceil(font.getlength(text)) + 8)
+    image = Image.new("RGBA", (width, height), marker_color(theme.BG, native))
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((0, 0, width - 1, height - 1), outline=marker_color(theme.DIVIDER, native))
+    draw.text((4, height // 2), text, anchor="lm", font=font, fill=marker_color(theme.ACCENT, native))
+    return image
+
+
+@lru_cache(maxsize=1)
+def marker_dot_image():
+    image = Image.new("RGBA", (9, 9), theme.BG)
+    ImageDraw.Draw(image).ellipse((2, 2, 6, 6), fill=theme.ACCENT)
+    return image
+
+
+def player_layout(points, size, own=None):
+    """Reserve every dot before finding a place for any nickname."""
+    width, height = size
+    dots = tuple((key, name, x, y) for key, name, x, y in points if 4 <= x < width - 4 and 4 <= y < height - 4)
+    boxes = MarkerBoxes()
+    if own:
+        x, y = own
+        boxes.add((x - 10, y - 12, x + 11, y + 13))
+    for _, _, x, y in dots:
+        boxes.add((x - 4, y - 4, x + 5, y + 5))
+    labels = []
+    for key, name, x, y in dots:
+        label_width, label_height = marker_name_image(name).size
+        locations = ((x + 6, y - label_height // 2), (x - 5 - label_width, y - label_height // 2),
+                     (x - label_width // 2, y + 6), (x - label_width // 2, y - 5 - label_height))
+        for left, top in locations:
+            right, bottom = left + label_width, top + label_height
+            box = left, top, right, bottom
+            if 0 <= left and right <= width and 0 <= top and bottom <= height and boxes.free(box):
+                boxes.add(box)
+                labels.append((key, name, box))
+                break
+    return dots, tuple(labels)
+
+
+class PlayerPins:
+    """Batch all screen markers above the canvas without activating a window."""
 
     def __init__(self, canvas):
         self.canvas = canvas
+        self.layer = None
+        self.use_native = sys.platform == "win32"
+        self.layout = (), ()
+        self.projection = None
         self.labels = {}
+        self.fallback = {}
 
-    def draw(self, points, size, center, scale, rotation=0.0):
-        if not self.labels and not points:
+    def draw(self, points, size, center, scale, rotation=0.0, *, own=None):
+        if not self.layout[0] and not points:
             return
         from render import map_projection
 
         project = map_projection(size, *center, scale, rotation)
-        visible = set()
-        for code, name, x, y in points:
-            left, top = project(x, y)
-            if 2 <= left < size[0] - 2 and 2 <= top < size[1] - 2:
-                visible.add(code)
-                position = round(left), round(top)
-                previous = self.labels.get(code)
-                if previous is None:
-                    label = tk.Label(self.canvas.master, bg=theme.BG, fg=theme.ACCENT, padx=3, font=(theme.FONT, 8))
-                else:
-                    label, old_name, old_position = previous
-                    if name == old_name and position == old_position:
-                        continue
-                label.configure(text="● " + (name if len(name) <= 20 else name[:19] + "…"))
-                label.place(in_=self.canvas, x=position[0], y=position[1], anchor="center")
-                label.lift()
-                self.labels[code] = label, name, position
-        for code in self.labels.keys() - visible:
-            self.labels.pop(code)[0].destroy()
+        dots = tuple((key, name, *map(round, project(x, y))) for key, name, x, y in points)
+        own_pixel = tuple(map(round, project(*own))) if own is not None else None
+        projection = dots, size, own_pixel
+        if projection == self.projection:
+            return
+        self.projection = projection
+        layout = player_layout(dots, size, own_pixel)
+        if layout == self.layout:
+            return
+        self.layout = layout
+        dots, names = layout
+        self.labels = {key: (x, y) for key, _, x, y in dots}
+        if self.use_native:
+            try:
+                self.draw_native(dots, names)
+                return
+            except (OSError, AttributeError, TypeError, ValueError):
+                if self.layer:
+                    self.layer.close()
+                    self.layer = None
+                self.use_native = False
+        self.draw_fallback(dots, names)
 
+    def draw_native(self, dots, names):
+        if not dots:
+            if self.layer:
+                self.layer.hide()
+            return
+        if self.layer is None:
+            self.layer = MapMarkerLayer(self.canvas)
+        boxes = [(x - 4, y - 4, x + 5, y + 5) for _, _, x, y in dots]
+        boxes.extend(box for _, _, box in names)
+        left, top, _, _ = boxes[0]
+        right, bottom = left, top
+        for a, b, c, d in boxes:
+            left, top = min(left, a), min(top, b)
+            right, bottom = max(right, c), max(bottom, d)
+        # Reuse the DIB while the marker bounds move within the same 16-pixel cells.
+        left, top = left // 16 * 16, top // 16 * 16
+        right, bottom = (right + 15) // 16 * 16, (bottom + 15) // 16 * 16
+        image = self.layer.backing((right - left, bottom - top))
+        draw = ImageDraw.Draw(image)
+        for _, name, (x, y, _, _) in names:
+            image.paste(marker_name_image(name, True), (x - left, y - top))
+        background, accent = marker_color(theme.BG, True), marker_color(theme.ACCENT, True)
+        for _, _, x, y in dots:
+            x, y = x - left, y - top
+            draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=background)
+            draw.ellipse((x - 2, y - 2, x + 2, y + 2), fill=accent)
+        self.layer.present((left, top))
+
+    def draw_fallback(self, dots, names):
+        items = {("dot", key): (marker_dot_image(), x - 4, y - 4) for key, _, x, y in dots}
+        items.update({("name", key): (marker_name_image(name), box[0], box[1]) for key, name, box in names})
+        for key in self.fallback.keys() - items.keys():
+            self.fallback.pop(key)[0].destroy()
+        for key, (image, x, y) in items.items():
+            previous = self.fallback.get(key)
+            if previous is None:
+                label = tk.Label(self.canvas.master, padx=0, pady=0, bg=theme.BG, borderwidth=0, highlightthickness=0)
+                drawn, position = None, None
+            else:
+                label, drawn, position, _ = previous
+            if image is not drawn:
+                photo = ImageTk.PhotoImage(image, master=label)
+                label.configure(image=photo)
+            else:
+                photo = previous[3]
+            if position != (x, y):
+                label.place(in_=self.canvas, x=x, y=y, anchor="nw")
+            self.fallback[key] = label, image, (x, y), photo
+
+    def close(self):
+        if self.layer:
+            self.layer.close()
+            self.layer = None
+        for widget, *_ in self.fallback.values():
+            widget.destroy()
+        self.fallback.clear()
 
 @dataclass(frozen=True)
 class MapViewport:
@@ -1188,13 +1327,16 @@ class MapPreview:
         self.teleport_button = overlay.button(header, "Teleports", self.open_teleports)
         if not self.external_map and not self.library and not overlay.args.demo:
             self.teleport_button.pack(side="right", padx=(0, 3))
-        if not self.library and overlay.relay_live and overlay.relay_live.token:
-            overlay.button(header, "Friends", overlay.open_friends).pack(side="right", padx=(0, 3))
+        self.live_review = None
+        if not self.library and not self.external_map and overlay.relay_live:
+            self.live_review = overlay.button(header, "Review Online", overlay.review_online)
+            if overlay.relay_live.review_uri:
+                self.live_review.pack(side="right", padx=3)
         self.edit_button = overlay.button(header, "Edit route", overlay.open_route_editor, role="primary")
         tk.Frame(self.window, height=1, bg=theme.DIVIDER).pack(fill="x")
         self.canvas = tk.Canvas(self.window, bg=theme.MAP_BG, borderwidth=0, highlightthickness=0, cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
-        self.friend_pins = FriendPins(self.canvas)
+        self.player_pins = PlayerPins(self.canvas)
         hud = getattr(overlay, "hardware_map", None)
         self.native = (NativePreview(self.canvas, software=hud is None or hud.disabled, retain_previous=True,
                                      retained=True)
@@ -1787,8 +1929,10 @@ class MapPreview:
             visible = self.presented[0]
             if self.teleports:
                 self.teleports.draw(visible)
-            points = self.view.friend_locations(self.map_id) if not self.external_map else ()
-            self.friend_pins.draw(points, visible.size, visible.center, visible.scale)
+            points = self.view.player_locations(self.map_id) if not self.external_map else ()
+            pose = self.player_pose() if points else None
+            self.player_pins.draw(points, visible.size, visible.center, visible.scale,
+                                  own=(pose.x, pose.y) if pose else None)
         if not self.job and self.needs_frame(*key):
             editor = self.editor
             route = editor.preview if editor else self.route
@@ -1829,6 +1973,7 @@ class MapPreview:
     def close(self):
         if self.library:
             self.library.detach()
+        self.player_pins.close()
         if self.timer is not None:
             self.window.after_cancel(self.timer)
         self.presentation_timer.set_active(False)

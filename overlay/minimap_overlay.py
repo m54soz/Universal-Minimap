@@ -32,11 +32,11 @@ from install_overlay import SYNC_FOLDER, documents_install
 from live_reload import APP_ICON, RELOAD_EXIT, ReloadSession
 from map_cache import read_portable, write_bytes
 from map_library import MapLibrary, map_page
-from map_preview import FriendPins, MapPreview, MapViewport, NativePreview, SoftwareDrivingSurface, draw_native_map
+from map_preview import PlayerPins, MapPreview, MapViewport, NativePreview, SoftwareDrivingSurface, draw_native_map
 from native_raster import DrivingTrail, available as raster_available
 from relay_browser import RelayRouteBrowser
 from relay_catalog import MAP_CATALOG, CatalogError, CatalogRoute, map_label, request
-from relay_link import FriendWindow, LinkError, LinkWindow, RelayAccess, RelayLive, inspect_account
+from relay_link import LIVE_NOTICE, LinkError, LinkWindow, RelayAccess, RelayLive, inspect_account
 from relay_maps import cache_fingerprint, import_map_cache
 from relay_sync import RelaySync
 from relay_upload import read_linked_account, read_sync_key, set_offline_mode
@@ -295,9 +295,8 @@ class Overlay:
         self.relay_live = RelayLive() if self.relay else None
         if self.relay_live:
             self.relay_live.account_changed(self.relay_account, self.relay_online)
-        self.friend_window = None
         self.live_timer = None
-        self.friend_map = self.friend_map_job = None
+        self.live_map = self.live_map_job = None
         self.relay_auth_job = None
         self.next_relay_auth = 0.0
         self.account_window = None
@@ -418,11 +417,16 @@ class Overlay:
             self.update_button = self.button(footer, "Updates", self.check_for_updates)
             self.update_button.pack(side="right", padx=3)
             tooltip(self.update_button, "Check for updates now. If Get new Setup appears, open the new installer download.")
+        if self.relay_live:
+            self.live_review = self.button(footer, "Review Online", self.review_online)
+            tooltip(self.live_review, "Review the updated Online connection on Relay once to enable live player markers.")
+            self.live_badge = tk.Label(footer, text="● Live players", bg=HEADER, fg=theme.ACCENT, font=(theme.FONT, 8))
+            tooltip(self.live_badge, LIVE_NOTICE)
         tk.Frame(root, height=1, bg=theme.DIVIDER).pack(side="bottom", fill="x")
 
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
         self.canvas.pack(side="top", fill="both", expand=True)
-        self.friend_pins = FriendPins(self.canvas)
+        self.player_pins = PlayerPins(self.canvas)
         self.hardware_map = (ThreadedDrivingMap(self.canvas, self.hud_worker, self.route_worker)
                              if sys.platform == "win32" and getattr(args, "hardware_hud", False) else None)
         self.image = self.canvas.create_image(0, 0, anchor="nw")
@@ -636,12 +640,10 @@ class Overlay:
         if self.map_preview and self.map_preview.editor and self.map_preview.editor is not self.drift:
             self.map_preview.editor.refresh_relay_controls()
 
-    def open_friends(self):
-        if self.relay_live and self.relay_live.token:
-            if self.friend_window:
-                self.friend_window.window.lift()
-            else:
-                self.friend_window = FriendWindow(self)
+    def review_online(self):
+        uri = self.relay_live.review_uri
+        if uri:
+            webbrowser.open(uri)
 
     def tick_live_relay(self):
         now = time.monotonic()
@@ -649,39 +651,52 @@ class Overlay:
         scope = None
         if (live.token and self.scene and self.level and self.level == self.log.level and self.log.known
                 and (not self.log.beammp or self.log.beammp_map == self.level)):
-            scope = self.resolve_friend_map()
+            scope = self.resolve_live_map()
         pose = self.pose if scope and now - self.last_pose <= 2 else None
         before = live.locations
         live.set_map(scope, pose)
         live.tick(now)
-        if before != live.locations or (not scope and self.friend_pins.labels):
+        self.update_live_indicators()
+        if before != live.locations or (not scope and self.player_pins.labels):
             self.invalidate()
         self.live_timer = self.root.after(500, self.tick_live_relay)
 
-    def resolve_friend_map(self):
+    def update_live_indicators(self):
+        live = self.relay_live
+        preview_review = self.map_preview.live_review if self.map_preview else None
+        for widget, visible in ((self.live_review, bool(live.review_uri)),
+                                (self.live_badge, live.published),
+                                (preview_review, bool(live.review_uri))):
+            if widget is not None and bool(widget.winfo_manager()) != visible:
+                if visible:
+                    widget.pack(side="right", padx=3)
+                else:
+                    widget.pack_forget()
+
+    def resolve_live_map(self):
         map_data = self.scene.level
         if map_data.source_fingerprint or not map_data.cache_entry:
             return self.level, map_data.source_fingerprint
         identity = self.level, map_data.cache_entry
-        if self.friend_map and self.friend_map[0] == identity:
-            return (self.level, self.friend_map[1]) if self.friend_map[1] else None
-        if self.friend_map_job is not None:
-            requested, future = self.friend_map_job
+        if self.live_map and self.live_map[0] == identity:
+            return (self.level, self.live_map[1]) if self.live_map[1] else None
+        if self.live_map_job is not None:
+            requested, future = self.live_map_job
             if not future.done():
                 return None
-            self.friend_map_job = None
+            self.live_map_job = None
             if requested == identity:
                 try:
                     fingerprint = future.result()
                 except (BadZipFile, OSError, ValueError, KeyError):
                     fingerprint = None
-                self.friend_map = identity, fingerprint
+                self.live_map = identity, fingerprint
                 return (self.level, fingerprint) if fingerprint else None
         future = self.raster_cache_worker.submit(cache_fingerprint, self.args.game, self.args.profile, self.level)
-        self.friend_map_job = identity, future
+        self.live_map_job = identity, future
         return None
 
-    def friend_locations(self, level):
+    def player_locations(self, level):
         live = self.relay_live
         return live.locations if live and live.scope and live.scope[0] == level else ()
 
@@ -1560,11 +1575,11 @@ class Overlay:
             rotation = math.remainder(rotation + self.camera_heading_rate * age, math.tau)
         scale = min(width, height) / (zoom_range * 2)
         if self.relay_live:
-            locations = self.friend_locations(self.level)
-            if self.friend_pins.labels or locations:
+            locations = self.player_locations(self.level)
+            if self.player_pins.labels or locations:
                 view_center = center or ((pose.x, pose.y) if pose else None)
-                self.friend_pins.draw(locations if view_center else (), (width, height),
-                                      view_center or (0, 0), scale, rotation)
+                self.player_pins.draw(locations if view_center else (), (width, height),
+                                      view_center or (0, 0), scale, rotation, own=(pose.x, pose.y) if pose else None)
         driving = pose is not None and center is None
         software_driving = (driving and not browsing and self.software_presentation
                             and (hardware is None or hardware.disabled))
@@ -1925,10 +1940,9 @@ class Overlay:
     def close(self):
         if self.live_timer is not None:
             self.root.after_cancel(self.live_timer)
-        if self.friend_window:
-            self.friend_window.close()
         if self.relay_live:
             self.relay_live.close()
+        self.player_pins.close()
         self.closed = True
         self.dismiss_startup_notice()
         if self.account_window:

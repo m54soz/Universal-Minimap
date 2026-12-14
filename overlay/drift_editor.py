@@ -62,6 +62,7 @@ class DriftEditor:
         self.move_mode = False
         self.move_index = None
         self.move_history = []
+        self.waypoint_edit = None
         self.suspended_editor = None
         self.surface = self.panel = None
         self.route_title = tk.StringVar(master=overlay.root)
@@ -428,12 +429,14 @@ class DriftEditor:
                                        command=lambda level=level: self.view.open_saved_routes(level))
 
     def reset_moves(self):
+        self.cancel_waypoint_edit()
         self.move_mode, self.move_index = False, None
         self.move_history.clear()
 
     def toggle_move(self, mode="move"):
         if self.draft is None or not self.draft.points:
             return
+        self.cancel_waypoint_edit()
         self.move_mode, self.move_index = (False if self.move_mode == mode else mode), None
         self.refresh(self.preview)
 
@@ -489,6 +492,7 @@ class DriftEditor:
             self.refresh(prefix=self.preview)
 
     def undo(self):
+        self.cancel_waypoint_edit()
         if self.move_history:
             self.move_mode, self.move_index = False, None
             self.draft, preview = self.move_history.pop()
@@ -522,6 +526,8 @@ class DriftEditor:
         return active, routes
 
     def save(self):
+        if getattr(self, "waypoint_edit", None):
+            return
         if not self.allowed or not self.preview or not self.preview.legs:
             self.details.configure(text="Add two separate waypoints before saving.")
             return
@@ -988,7 +994,8 @@ class DriftEditor:
         cx, cy = canvas.winfo_width() / 2, canvas.winfo_height() / 2
         wx, wy = center[0] + (event.x - cx) / scale, center[1] - (event.y - cy) / scale
         if self.move_mode:
-            self.move_at(wx, wy, scale)
+            if not self.waypoint_edit:
+                self.move_at(wx, wy, scale)
             return
         points = self.draft.points
         gap = bool(points and event.state & 0x0001)  # Tk Shift modifier.
@@ -1021,8 +1028,7 @@ class DriftEditor:
             if math.hypot(points[index][0] - x, points[index][1] - y) * scale > 10:
                 return
             if self.move_mode == "remove":
-                draft, preview = remove_waypoint(self.draft, self.preview, index, self.graph_for_scene())
-                self.apply_waypoint_edit(draft, preview)
+                self.edit_waypoint(remove_waypoint, self.draft, self.preview, index, self.graph_for_scene())
                 return
             if self.move_mode == "insert" and index == len(points) - 1 and not self.draft.loop:
                 self.details.configure(text="Pick an earlier waypoint, or cancel and click the map to add at the end.")
@@ -1043,11 +1049,45 @@ class DriftEditor:
         if not valid_point(target):
             return
         if inserting:
-            draft, preview = insert_waypoint(self.draft, self.preview, index + 1, target, graph, radius)
+            self.edit_waypoint(insert_waypoint, self.draft, self.preview, index + 1, target, graph, radius)
         else:
             draft = replace(self.draft, points=(*points[:index], target, *points[index + 1:]))
-            preview = move_waypoint(self.draft, self.preview, index, target, graph, radius)
-        self.apply_waypoint_edit(draft, preview)
+            self.edit_waypoint(move_waypoint, self.draft, self.preview, index, target, graph, radius, draft=draft)
+
+    def edit_waypoint(self, planner, *args, draft=None):
+        def compute():
+            result = planner(*args)
+            return result if draft is None else (draft, result)
+
+        if len(self.preview.line) < 4096:
+            self.apply_waypoint_edit(*compute())
+            return
+        job = self.view.worker.submit(compute)
+        self.waypoint_edit = job
+        self.details.configure(text="Updating waypoint…")
+        self.save_button.configure(state="disabled")
+        self.view.root.after(8, self.finish_waypoint_edit, job, self.surface, self.draft)
+
+    def finish_waypoint_edit(self, job, surface, original):
+        if self.waypoint_edit is not job:
+            return
+        if not job.done():
+            self.view.root.after(8, self.finish_waypoint_edit, job, surface, original)
+            return
+        self.waypoint_edit = None
+        self.save_button.configure(state="normal")
+        if self.surface is surface and self.draft is original:
+            try:
+                self.apply_waypoint_edit(*job.result())
+            except (OSError, ValueError, RuntimeError, MemoryError):
+                self.details.configure(text="Could not update the waypoint.")
+
+    def cancel_waypoint_edit(self):
+        job = getattr(self, "waypoint_edit", None)
+        if job:
+            job.cancel()
+            self.waypoint_edit = None
+            self.save_button.configure(state="normal")
 
     def apply_waypoint_edit(self, draft, preview):
         if preview.issue:

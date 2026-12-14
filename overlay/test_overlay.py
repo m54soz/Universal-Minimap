@@ -43,7 +43,8 @@ from map_cache import (DRIVING_TILE_XPRESS, RASTER_MAGIC, RASTER_XPRESS_MAGIC, d
                        write_driving_tiles, write_raster, xpress_api, xpress_buffer)
 from map_library import LibraryData, LibraryMap, MapLibrary, folder_cache_bytes, map_page
 from map_preview import (MapPreview, MapViewport, NativePreview, PreviewRoadCache, PreviewTexturePatch, PreviewTextureRef,
-                         SoftwareDrivingSurface, draw_preview, draw_preview_frame, fitted_view, shared_route_ends)
+                         SoftwareDrivingSurface, draw_preview, draw_preview_frame, fitted_view, player_layout,
+                         shared_route_ends)
 from minimap_overlay import (APP_UPDATE_INTERVAL, Overlay, default_profile, detect_sync_folder, find_game, main, read_arrow_mode,
                              relay_sync_folder, show_overlay_window, startup_relay_account)
 import native_raster
@@ -54,8 +55,9 @@ from relay_catalog import (BRIDGE_FORMAT, CatalogError, CatalogRoute, FolderCata
                            restore_published_route, route_backdrop)
 from relay_routes import export_route, relay_url
 from relay_maps import encode_archive_map, export_map_cache, import_map_cache
-from relay_link import (LOCATION, LOCATIONS, PRESENCE, LinkError, RelayAccess, RelayLive, exchange_locations,
-                        fetch_sync_key, inspect_account, start_link, wait_for_approval)
+from relay_link import (LIVE_CLEAR, LIVE_HEARTBEAT, PLAYERS, PRESENCE, LinkError, RelayAccess, RelayLive,
+                        exchange_locations, fetch_sync_key, inspect_account, live_positions, request_live, start_link,
+                        wait_for_approval)
 from relay_sync import RelaySync
 from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, download_map_cache, read_linked_account,
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
@@ -4845,7 +4847,7 @@ class OverlayTests(unittest.TestCase):
                 store.add("italy", "runway", (0, 0, 0), 0)
             self.assertEqual(store.load("italy"), [pin])
 
-    def test_relay_offline_presence_and_explicit_friend_sharing(self):
+    def test_relay_offline_presence_and_automatic_live_positions(self):
         with patch("relay_link.ThreadPoolExecutor") as executor, patch("relay_link.request_live") as api:
             def immediate(work, *args, **kwargs):
                 future = Future()
@@ -4853,7 +4855,7 @@ class OverlayTests(unittest.TestCase):
                 return future
 
             executor.return_value.submit.side_effect = immediate
-            api.side_effect = lambda path, **_: {"locations": []} if path == LOCATIONS else {"ok": True}
+            api.side_effect = lambda path, **_: {"players": []} if path == PLAYERS else {"ok": True}
             live = RelayLive()
             live.tick(0)
             initial = {"session_id": live.presence_id, "mode": "offline"}
@@ -4863,45 +4865,152 @@ class OverlayTests(unittest.TestCase):
             live.set_map(("italy", "d" * 64), Pose(1, 2, 3, 10, math.pi))
             live.tick(1)
             self.assertNotEqual(live.presence_id, initial["session_id"])
-            self.assertNotIn(LOCATION, [request.args[0] for request in api.call_args_list])
-            live.start_sharing()
-            session = live.sharing
             live.tick(2)
-            live.tick(3)
+            session = live.session
             queued = live.stopped
-            api.assert_any_call(LOCATION, token="fixture", body={"action": "enable", "session_id": session})
-            api.assert_any_call(LOCATION, token="fixture", body={"action": "update", "session_id": session,
-                                "map_id": "italy", "fingerprint": "d" * 64, "x": 1, "y": 2, "heading": 180})
-            live.set_map(("west_coast_usa", None), None)
-            api.assert_any_call(LOCATION, token="fixture", body={"action": "clear", "session_id": session})
-            self.assertIsNone(live.sharing)
-            self.assertTrue(queued.is_set())
+            self.assertEqual(api.call_args_list, [
+                call(PRESENCE, token="fixture", body={"mode": "linked", "session_id": live.presence_id}),
+                call(PLAYERS, token="fixture", query={"map": "italy", "fingerprint": "d" * 64}),
+                call(LIVE_HEARTBEAT, token="fixture", body={"session_id": session, "map_id": "italy",
+                     "fingerprint": "d" * 64, "x": 1, "y": 2, "heading": 180}),
+                call(PLAYERS, token="fixture", query={"map": "italy", "fingerprint": "d" * 64})])
+            self.assertTrue(live.published)
             api.reset_mock()
-            exchange_locations("fixture", session, ("italy", "d" * 64), Pose(1, 2, 3, 10, 0), queued)
-            api.assert_called_once_with(LOCATIONS, token="fixture", query={"map": "italy", "fingerprint": "d" * 64})
+            live.set_map(("west_coast_usa", None), Pose(20, 30, 4, 0, 0))
+            api.assert_called_once_with(LIVE_CLEAR, token="fixture", body={"session_id": session})
+            self.assertFalse(live.published)
+            self.assertIsNone(live.session)
+            self.assertTrue(queued.is_set())
+            live.tick(3)
+            self.assertNotEqual(live.session, session)
+            self.assertEqual(api.call_args_list[-2].kwargs["body"]["map_id"], "west_coast_usa")
+            api.reset_mock()
+            exchange_locations("fixture", ("italy", "d" * 64), Pose(1, 2, 3, 10, 0), session, queued, True)
+            api.assert_not_called()
+            live.account_changed(SimpleNamespace(token="fixture"), False)
+            api.reset_mock()
+            live.tick(4)
+            api.assert_called_once_with(PRESENCE, token=None, body={"mode": "offline", "session_id": live.presence_id})
 
-    def test_friend_location_query_uses_exact_scope_and_sanitizes_markers(self):
+    def test_live_player_queries_use_exact_scope_and_sanitize_markers(self):
         with patch("relay_link.request_live") as api:
-            api.return_value = {"locations": [{"friend_code": "a" * 32, "nickname": "Driver", "x": -2, "y": 3},
-                                              {"friend_code": "b" * 32, "nickname": "Bad", "x": "5", "y": 0}]}
-            self.assertEqual(exchange_locations("fixture", None, ("italy", None), None),
-                             ((("a" * 32, "Driver", -2, 3),), None))
-            api.assert_called_once_with(LOCATIONS, token="fixture", query={"map": "italy"})
+            api.side_effect = [{"ok": True}, {"players": [
+                {"player_id": "a" * 32, "nickname": "Driver", "x": -2, "y": 3},
+                {"player_id": "b" * 32, "nickname": "Bad", "x": "5", "y": 0}]}]
+            pose = Pose(0, 0, 0, 0, 0)
+            self.assertEqual(exchange_locations("fixture", ("italy", None), pose, "e" * 32, Event(), True),
+                             ((("a" * 32, "Driver", -2, 3),), True))
+            self.assertEqual(api.call_args, call(PLAYERS, token="fixture", query={"map": "italy"}))
 
-    def test_friend_scope_waits_for_the_loaded_map_content_fingerprint(self):
+    def test_generated_guest_names_shorten_and_labels_clear_all_markers(self):
+        names = ["Guest0008712389", "guest 87654321", "Guest123", "Guest driver"]
+        payload = {"players": [{"player_id": f"{i:032x}", "nickname": name, "x": 30 + i * 24, "y": 55}
+                               for i, name in enumerate(names)]}
+        points = [(key, name, round(x), round(y)) for key, name, x, y in live_positions(payload)]
+        self.assertEqual([row[1] for row in points], ["Guest", "Guest", "Guest123", "Guest driver"])
+        dots, labels = player_layout(points, (220, 110), own=(125, 55))
+        self.assertEqual(len(dots), 4)
+        self.assertTrue(labels)
+        forbidden = [(x - 4, y - 4, x + 5, y + 5) for _, _, x, y in dots]
+        forbidden.append((115, 43, 136, 68))
+        for _, _, (left, top, right, bottom) in labels:
+            self.assertTrue(all(right <= x or bottom <= y or left >= end_x or top >= end_y
+                                for x, y, end_x, end_y in forbidden))
+            forbidden.append((left, top, right, bottom))
+
+    def test_long_waypoint_edits_finish_on_the_window_or_are_discarded_when_cancelled(self):
+        editor = DriftEditor.__new__(DriftEditor)
+        editor.view, editor.surface, editor.draft = Mock(), object(), Route(((0, 0, 0),))
+        editor.preview = Mock(line=[None] * 4100)
+        editor.details, editor.save_button, editor.apply_waypoint_edit = Mock(), Mock(), Mock()
+        future = Future()
+        planner = Mock()
+        editor.view.worker.submit.return_value = future
+        editor.edit_waypoint(planner)
+        self.assertFalse(planner.called)
+        self.assertTrue(editor.save_button.configure.called)
+        callback = editor.view.root.after.call_args.args[1:]
+        expected = (Route(((1, 0, 0),)), Plan([], [], 0.0))
+        planner.return_value = expected
+        future.set_result(editor.view.worker.submit.call_args.args[0]())
+        callback[0](*callback[1:])
+        editor.apply_waypoint_edit.assert_called_once_with(*expected)
+        editor.apply_waypoint_edit.reset_mock()
+
+        pending = Future()
+        editor.view.worker.submit.return_value = pending
+        editor.edit_waypoint(planner)
+        callback = editor.view.root.after.call_args.args[1:]
+        editor.cancel_waypoint_edit()
+        callback[0](*callback[1:])
+        self.assertTrue(pending.cancelled())
+        editor.apply_waypoint_edit.assert_not_called()
+
+    def test_live_positions_resume_after_online_connection_review_without_relink(self):
+        uri = "https://gptrelay.tech/minimap/connections?live=" + "e" * 32
+        with patch("relay_link.ThreadPoolExecutor") as executor, patch("relay_link.request_live") as api:
+            def immediate(work, *args, **kwargs):
+                future = Future()
+                try:
+                    future.set_result(work(*args, **kwargs))
+                except LinkError as error:
+                    future.set_exception(error)
+                return future
+
+            def response(path, **_):
+                if path == PLAYERS:
+                    if not approved:
+                        raise LinkError("Review", status=403, verification_uri=uri)
+                    return {"players": [{"player_id": "c" * 32, "nickname": "Driver", "x": 2, "y": 3}]}
+                return {"ok": True}
+
+            approved = False
+            executor.return_value.submit.side_effect = immediate
+            api.side_effect = response
+            live = RelayLive()
+            live.account_changed(SimpleNamespace(token="fixture"), True)
+            live.set_map(("italy", None), Pose(1, 2, 3, 10, 0))
+            live.tick(0)
+            live.tick(1)
+            self.assertEqual(live.review_uri, uri)
+            self.assertEqual([request.args[0] for request in api.call_args_list], [PRESENCE, PLAYERS])
+            self.assertFalse(live.published)
+            approved = True
+            live.tick(16)
+            live.tick(17)
+            self.assertEqual([request.args[0] for request in api.call_args_list],
+                             [PRESENCE, PLAYERS, PLAYERS, LIVE_HEARTBEAT, PLAYERS])
+            self.assertIsNone(live.review_uri)
+            self.assertTrue(live.published)
+            self.assertEqual(live.locations, (("c" * 32, "Driver", 2, 3),))
+
+    def test_online_review_links_must_match_the_relay_device_page(self):
+        uri = "https://gptrelay.tech/minimap/connections?live=" + "d" * 32
+        with patch("relay_link.HTTPSConnection") as connection:
+            response = connection.return_value.getresponse.return_value
+            response.status = 403
+            for url, expected in ((uri, uri), (uri + "&next=elsewhere", None),
+                                  (uri.replace("gptrelay.tech", "gptrelay.tech.invalid"), None)):
+                response.read.return_value = json.dumps({"code": "live_access_required", "verification_uri": url}).encode()
+                with self.assertRaises(LinkError) as error:
+                    request_live(PLAYERS, token="fixture", query={"map": "italy"})
+                self.assertEqual(error.exception.status, 403)
+                self.assertEqual(error.exception.verification_uri, expected)
+
+    def test_live_player_scope_waits_for_the_loaded_map_content_fingerprint(self):
         overlay = Overlay.__new__(Overlay)
         overlay.level = "italy"
         overlay.args = SimpleNamespace(game=Path("game"), profile=Path("profile"))
         overlay.scene = SimpleNamespace(level=LevelData("Italy", [], [], [], cache_entry=(Path("cache"), "b" * 64)))
-        overlay.friend_map = overlay.friend_map_job = None
+        overlay.live_map = overlay.live_map_job = None
         future = Future()
         overlay.raster_cache_worker = Mock()
         overlay.raster_cache_worker.submit.return_value = future
-        self.assertIsNone(overlay.resolve_friend_map())
-        self.assertIsNone(overlay.resolve_friend_map())
+        self.assertIsNone(overlay.resolve_live_map())
+        self.assertIsNone(overlay.resolve_live_map())
         future.set_result("c" * 64)
-        self.assertEqual(overlay.resolve_friend_map(), ("italy", "c" * 64))
-        self.assertEqual(overlay.resolve_friend_map(), ("italy", "c" * 64))
+        self.assertEqual(overlay.resolve_live_map(), ("italy", "c" * 64))
+        self.assertEqual(overlay.resolve_live_map(), ("italy", "c" * 64))
         self.assertEqual(overlay.raster_cache_worker.submit.call_count, 1)
 
     def test_windows_overlay_reenables_input_only_after_passive_style_is_set(self):
