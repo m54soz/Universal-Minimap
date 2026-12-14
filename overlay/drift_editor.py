@@ -10,7 +10,8 @@ import tkinter as tk
 from tkinter import filedialog
 
 from drift import (MAX_POINTS, MAX_ROUTE_TITLE, MAX_WAYPOINT_SNAP, Plan, RoadGraph, Route, RouteStore,
-                   markers_for, move_waypoint, plan_route, public_editor_name, read_route, route_start_pose, valid_point,
+                   insert_waypoint, markers_for, move_waypoint, plan_route, public_editor_name, read_route,
+                   remove_waypoint, route_start_pose, valid_point,
                    version_time)
 from drift_arrows import ARROW_MODES
 from relay_catalog import CatalogRoute, map_label
@@ -90,8 +91,11 @@ class DriftEditor:
         self.panel.pack(side="top", fill="x", before=surface.canvas)
         head = tk.Frame(self.panel, bg=theme.PANEL)
         head.pack(fill="x")
-        self.move_button = overlay.button(head, "Move waypoint", self.toggle_move)
-        self.move_button.pack(side="left")
+        self.waypoint_buttons = {}
+        for mode in ("move", "insert", "remove"):
+            button = overlay.button(head, f"{mode.title()} waypoint", lambda mode=mode: self.toggle_move(mode))
+            button.pack(side="left", padx=(0, 3))
+            self.waypoint_buttons[mode] = button
         self.solo_note = self.label(head, "Drift guidance · Solo only", color=theme.MUTED)
         self.solo_note.pack(side="right")
         self.arrow_button = overlay.button(head, f"Arrows · {ARROW_MODES[overlay.arrow_mode]}", self.cycle_arrows,
@@ -427,10 +431,10 @@ class DriftEditor:
         self.move_mode, self.move_index = False, None
         self.move_history.clear()
 
-    def toggle_move(self):
+    def toggle_move(self, mode="move"):
         if self.draft is None or not self.draft.points:
             return
-        self.move_mode, self.move_index = not self.move_mode, None
+        self.move_mode, self.move_index = (False if self.move_mode == mode else mode), None
         self.refresh(self.preview)
 
     def refresh(self, preview=None, *, prefix=None):
@@ -451,14 +455,23 @@ class DriftEditor:
         count = len(self.draft.points)
         tip = ROUTE_MESSAGES.get(self.preview.issue, f"{count}/{MAX_POINTS} waypoints · Click to add · Drag to pan")
         can_edit_roads = bool(graph and graph.segments)
-        self.move_button.configure(state="normal" if count and can_edit_roads else "disabled",
-                                   text="Cancel move" if self.move_mode else "Move waypoint")
-        if self.move_mode:
+        for mode, enabled in (("move", count and can_edit_roads),
+                              ("insert", 2 <= count < MAX_POINTS and can_edit_roads),
+                              ("remove", count and len(self.preview.vertices) == count and not self.preview.issue)):
+            self.waypoint_buttons[mode].configure(state="normal" if enabled else "disabled",
+                                                  text=f"Cancel {mode}" if self.move_mode == mode
+                                                  else f"{mode.title()} waypoint")
+        if self.move_mode == "move":
             tip = ("Click the waypoint to move." if self.move_index is None else
                    f"Click the new position for waypoint {self.move_index + 1}.")
-        if graph is None:
+        elif self.move_mode == "insert":
+            tip = ("Click the waypoint that should come before the new one." if self.move_index is None else
+                   f"Click where to insert a waypoint after waypoint {self.move_index + 1}.")
+        elif self.move_mode == "remove":
+            tip = "Click the waypoint to remove. The route stays in place."
+        if graph is None and self.move_mode != "remove":
             tip = "Preparing roads for route editing…"
-        elif not can_edit_roads:
+        elif not can_edit_roads and self.move_mode != "remove":
             tip = ("Loading road data…" if self.off_map and self.surface.scene_job else
                    "Waypoint editing needs this map’s road data." if self.off_map else "This map has no usable road data.")
         road_state = "disabled" if graph is None or (self.off_map and not can_edit_roads) else "normal"
@@ -479,6 +492,7 @@ class DriftEditor:
         if self.move_history:
             self.move_mode, self.move_index = False, None
             self.draft, preview = self.move_history.pop()
+            self.loop.set(self.draft.loop)
             self.refresh(preview)
         elif self.draft is not None and self.draft.points:
             self.reset_moves()
@@ -996,17 +1010,25 @@ class DriftEditor:
         if len(preview.waypoints) != len(draft.points):
             self.details.configure(text=ROUTE_MESSAGES[preview.issue])
             return
+        self.move_history.append((self.draft, self.preview))
         self.draft = draft
-        self.move_history.clear()
         self.refresh(preview)
 
     def move_at(self, x, y, scale):
         points = self.draft.points
         if self.move_index is None:
             index = min(range(len(points)), key=lambda i: math.hypot(points[i][0] - x, points[i][1] - y))
-            if math.hypot(points[index][0] - x, points[index][1] - y) * scale <= 10:
-                self.move_index = index
-                self.refresh(self.preview)
+            if math.hypot(points[index][0] - x, points[index][1] - y) * scale > 10:
+                return
+            if self.move_mode == "remove":
+                draft, preview = remove_waypoint(self.draft, self.preview, index, self.graph_for_scene())
+                self.apply_waypoint_edit(draft, preview)
+                return
+            if self.move_mode == "insert" and index == len(points) - 1 and not self.draft.loop:
+                self.details.configure(text="Pick an earlier waypoint, or cancel and click the map to add at the end.")
+                return
+            self.move_index = index
+            self.refresh(self.preview)
             return
         index = self.move_index
         graph = self.graph_for_scene()
@@ -1014,17 +1036,26 @@ class DriftEditor:
             return
         radius = max(2, min(MAX_WAYPOINT_SNAP, 8 / scale))
         target = (x, y, points[index][2])
-        anchor = graph.waypoint_match(target, radius, index in self.draft.gaps)
+        inserting = self.move_mode == "insert"
+        anchor = graph.waypoint_match(target, radius, not inserting and index in self.draft.gaps)
         if anchor:
             target = (x, y, anchor[1][2])
         if not valid_point(target):
             return
-        preview = move_waypoint(self.draft, self.preview, index, target, graph, radius)
+        if inserting:
+            draft, preview = insert_waypoint(self.draft, self.preview, index + 1, target, graph, radius)
+        else:
+            draft = replace(self.draft, points=(*points[:index], target, *points[index + 1:]))
+            preview = move_waypoint(self.draft, self.preview, index, target, graph, radius)
+        self.apply_waypoint_edit(draft, preview)
+
+    def apply_waypoint_edit(self, draft, preview):
         if preview.issue:
             self.details.configure(text=ROUTE_MESSAGES[preview.issue])
             return
         self.move_history.append((self.draft, self.preview))
-        self.draft = replace(self.draft, points=(*points[:index], target, *points[index + 1:]),
-                             line=preview.line, vertices=preview.vertices)
+        frozen = len(preview.line) >= 2
+        self.draft = replace(draft, line=preview.line if frozen else (), vertices=preview.vertices if frozen else ())
+        self.loop.set(draft.loop)
         self.move_mode, self.move_index = False, None
         self.refresh(preview)

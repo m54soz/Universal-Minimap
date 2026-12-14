@@ -463,6 +463,9 @@ class CameraReader:
         return match.group(1) if match and safe_level(match.group(1)) else ""
 
     def teleport_to_start(self, expected_level, position, heading, still_allowed):
+        return self.teleport_vehicle(expected_level, position, heading, still_allowed, "Moved to waypoint 1.")
+
+    def teleport_vehicle(self, expected_level, position, heading, still_allowed, success="Teleported."):
         if not still_allowed():
             return "Teleport is available in single-player only."
         status = self._read("get_status", {})
@@ -485,7 +488,7 @@ class CameraReader:
         }, timeout=2)
         if not isinstance(text, str) or not text.startswith(f"set vehicle {vehicle_id} to ("):
             return "BeamNG did not confirm the teleport."
-        return "Moved to waypoint 1."
+        return success
 
     def navgraph(self, expected_level):
         if self.current_level() != expected_level:
@@ -893,6 +896,7 @@ class LevelData:
     runtime_roads: bool = False
     cache_entry: tuple[Path, str] | None = None
     raster_digest: bytes | None = None
+    source_fingerprint: str | None = None
 
     def save_cache(self, *, identify_raster=False):
         if not self.cache_entry or not (self.roads or self.terrain):
@@ -958,9 +962,10 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
         if (cached is None or cached["runtime_roads"]) and relay_inbox is not None and next(
                 relay_inbox.glob("map-*.relay-map.json"), None) is not None:
             try:
-                fingerprint = map_fingerprint(archive, level)
+                fingerprint = output.source_fingerprint = map_fingerprint(archive, level)
                 path = relay_inbox / f"map-{fingerprint}.relay-map.json"
-                match = LevelData(**read_portable(path, level, fingerprint), cache_entry=output.cache_entry)
+                match = LevelData(**read_portable(path, level, fingerprint), cache_entry=output.cache_entry,
+                                  source_fingerprint=fingerprint)
                 if is_map_title_key(match.name):
                     match.name = title
                 if not road_inventory:
@@ -971,10 +976,12 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
         shared_path = None
         if shared_folder is not None:
             try:
-                fingerprint = map_fingerprint(archive, level)
+                fingerprint = output.source_fingerprint or map_fingerprint(archive, level)
+                output.source_fingerprint = fingerprint
                 shared_path = portable_path(shared_folder, level, fingerprint)
                 if cached is None and shared_path.is_file():
-                    match = LevelData(**read_portable(shared_path, level, fingerprint), cache_entry=output.cache_entry)
+                    match = LevelData(**read_portable(shared_path, level, fingerprint), cache_entry=output.cache_entry,
+                                      source_fingerprint=fingerprint)
                     if is_map_title_key(match.name):
                         match.name = title
                     if not road_inventory:
@@ -990,7 +997,7 @@ def load_level(game: Path, profile: Path, level: str, cache_folder: Path | None 
                     write_portable(shared_path, level, fingerprint, cached)
                 except (OSError, ValueError):
                     pass
-            return LevelData(**cached, cache_entry=output.cache_entry)
+            return LevelData(**cached, cache_entry=output.cache_entry, source_fingerprint=output.source_fingerprint)
         output.name = map_display_name(archive, level) or title
         prefix = f"levels/{level}/main/"
         waters, terrain = [], []

@@ -18,10 +18,11 @@ Download [Universal-Minimap-Setup.exe](https://github.com/m54soz/Universal-Minim
 - Vehicle-up and north-up maps, with optional Camera Up in single-player.
 - Vehicle Up uses MotionSim yaw and heading history to follow quick drift transitions. The driving HUD keeps the detailed road and route layers visible as it moves.
 - Roads, terrain, landmarks, mph, and an accurate scale. Map geometry is cached for reuse. The overlay hides behind other windows and while the BeamNG pause menu is open.
-- A large pannable map, route editing with up to 50 waypoints, and saved versions you can restore. Saved routes retain their name, coordinates and exact path.
-- Single-player road chevrons and **Go to start** through BeamNG's optional MCP server. Choose route arrows, drift-line arrows or both.
+- A large pannable map, route editing with up to 50 waypoints, and saved versions you can restore. Move, insert or remove a selected waypoint.
+- Single-player road chevrons, **Go to start**, and named **Teleports** through BeamNG's optional MCP server. Choose route arrows, drift-line arrows or both.
 - Local use in **Use offline mode**. Link Relay and fetch an upload key for the shared route and map libraries. You can browse, preview and save routes for other maps, and edit them when the required map data is available.
 - Automatic sync for eligible stock maps and maps from a recognized live BeamMP server. Disk-only mods remain local. Routes and map uploads queue locally during outages.
+- Add Relay friends by code. You can choose to share your vehicle position with accepted friends on the same map version. Relay shows admins active session counts and linked nicknames. Offline sessions send an anonymous usage signal.
 
 Minimap preferences, route saves, caches and account credentials live in the user's local profile. Windows protects the saved account credentials. The source and installer contain no user saves or keys.
 

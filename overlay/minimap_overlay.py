@@ -20,6 +20,7 @@ import tkinter as tk
 from tkinter import messagebox
 from traceback import format_exception
 import webbrowser
+from zipfile import BadZipFile
 
 from app_updates import LATEST_RELEASE, download_update, find_update, read_build
 from beamng_data import (CameraReader, LevelData, LevelLog, MotionPortError, MotionReceiver, Pose, load_level,
@@ -31,11 +32,11 @@ from install_overlay import SYNC_FOLDER, documents_install
 from live_reload import APP_ICON, RELOAD_EXIT, ReloadSession
 from map_cache import read_portable, write_bytes
 from map_library import MapLibrary, map_page
-from map_preview import MapPreview, MapViewport, NativePreview, SoftwareDrivingSurface, draw_native_map
+from map_preview import FriendPins, MapPreview, MapViewport, NativePreview, SoftwareDrivingSurface, draw_native_map
 from native_raster import DrivingTrail, available as raster_available
 from relay_browser import RelayRouteBrowser
 from relay_catalog import MAP_CATALOG, CatalogError, CatalogRoute, map_label, request
-from relay_link import LinkError, LinkWindow, RelayAccess, inspect_account
+from relay_link import FriendWindow, LinkError, LinkWindow, RelayAccess, RelayLive, inspect_account
 from relay_maps import cache_fingerprint, import_map_cache
 from relay_sync import RelaySync
 from relay_upload import read_linked_account, read_sync_key, set_offline_mode
@@ -177,7 +178,8 @@ def runtime_layers(api, level, existing):
     roads = api.navgraph(level)
     if not roads:
         return None
-    data = LevelData(existing.name, roads, existing.points, existing.terrain, True, existing.cache_entry)
+    data = LevelData(existing.name, roads, existing.points, existing.terrain, True, existing.cache_entry,
+                     source_fingerprint=existing.source_fingerprint)
     data.save_cache(identify_raster=True)
     scene = MapLayers(data)
     scene.prepare_driving()
@@ -290,6 +292,12 @@ class Overlay:
         self.relay_account = access.account
         self.relay_online = access.online
         self.relay_admin = access.can_remove_routes
+        self.relay_live = RelayLive() if self.relay else None
+        if self.relay_live:
+            self.relay_live.account_changed(self.relay_account, self.relay_online)
+        self.friend_window = None
+        self.live_timer = None
+        self.friend_map = self.friend_map_job = None
         self.relay_auth_job = None
         self.next_relay_auth = 0.0
         self.account_window = None
@@ -414,6 +422,7 @@ class Overlay:
 
         self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, borderwidth=0)
         self.canvas.pack(side="top", fill="both", expand=True)
+        self.friend_pins = FriendPins(self.canvas)
         self.hardware_map = (ThreadedDrivingMap(self.canvas, self.hud_worker, self.route_worker)
                              if sys.platform == "win32" and getattr(args, "hardware_hud", False) else None)
         self.image = self.canvas.create_image(0, 0, anchor="nw")
@@ -460,6 +469,8 @@ class Overlay:
         self.key_timer = root.after(12, self.keys_tick)
         self.tick_timer = root.after(0, self.tick)
         self.start_app_update()
+        if self.relay_live:
+            self.live_timer = root.after(0, self.tick_live_relay)
 
     @staticmethod
     def button(parent, label, command, width=None, *, role="default"):
@@ -606,6 +617,8 @@ class Overlay:
 
     def set_relay_access(self, access):
         self.relay_account, self.relay_online = access.account, access.online
+        if self.relay_live:
+            self.relay_live.account_changed(access.account, access.online)
         self.update_relay_admin(access.can_remove_routes)
         self.next_relay_check = 0.0
         self.next_relay_auth = 0.0
@@ -622,6 +635,55 @@ class Overlay:
             self.map_library.access_changed()
         if self.map_preview and self.map_preview.editor and self.map_preview.editor is not self.drift:
             self.map_preview.editor.refresh_relay_controls()
+
+    def open_friends(self):
+        if self.relay_live and self.relay_live.token:
+            if self.friend_window:
+                self.friend_window.window.lift()
+            else:
+                self.friend_window = FriendWindow(self)
+
+    def tick_live_relay(self):
+        now = time.monotonic()
+        live = self.relay_live
+        scope = None
+        if (live.token and self.scene and self.level and self.level == self.log.level and self.log.known
+                and (not self.log.beammp or self.log.beammp_map == self.level)):
+            scope = self.resolve_friend_map()
+        pose = self.pose if scope and now - self.last_pose <= 2 else None
+        before = live.locations
+        live.set_map(scope, pose)
+        live.tick(now)
+        if before != live.locations or (not scope and self.friend_pins.labels):
+            self.invalidate()
+        self.live_timer = self.root.after(500, self.tick_live_relay)
+
+    def resolve_friend_map(self):
+        map_data = self.scene.level
+        if map_data.source_fingerprint or not map_data.cache_entry:
+            return self.level, map_data.source_fingerprint
+        identity = self.level, map_data.cache_entry
+        if self.friend_map and self.friend_map[0] == identity:
+            return (self.level, self.friend_map[1]) if self.friend_map[1] else None
+        if self.friend_map_job is not None:
+            requested, future = self.friend_map_job
+            if not future.done():
+                return None
+            self.friend_map_job = None
+            if requested == identity:
+                try:
+                    fingerprint = future.result()
+                except (BadZipFile, OSError, ValueError, KeyError):
+                    fingerprint = None
+                self.friend_map = identity, fingerprint
+                return (self.level, fingerprint) if fingerprint else None
+        future = self.raster_cache_worker.submit(cache_fingerprint, self.args.game, self.args.profile, self.level)
+        self.friend_map_job = identity, future
+        return None
+
+    def friend_locations(self, level):
+        live = self.relay_live
+        return live.locations if live and live.scope and live.scope[0] == level else ()
 
     def update_relay_admin(self, allowed):
         allowed = bool(self.relay_online and allowed)
@@ -865,6 +927,8 @@ class Overlay:
             self.catalog.close()
             self.catalog.reset_follow()
         self.level = level
+        if self.relay_live:
+            self.relay_live.set_map(None, None)
         if level and self.relay_online:
             self.relay_joined[level] = self.observed_beammp_server(level, time.monotonic())
         self.scene = self.roads = None
@@ -1431,6 +1495,22 @@ class Overlay:
 
         return self.arrow_worker.submit(self.camera.teleport_to_start, level, position, heading, still_allowed)
 
+    def teleport_allowed(self, level):
+        return bool(not self.closed and self.camera and self.pose and self.log.known and not self.log.beammp
+                    and self.level == self.log.level == level)
+
+    def teleport_to_saved(self, level, point, preview):
+        session_log = LevelLog(self.log.path)
+
+        def still_allowed():
+            return (self.teleport_allowed(level) and self.map_preview is preview
+                    and preview.teleports is not None and preview.keys.visible
+                    and session_log.read() == level and not session_log.beammp)
+
+        x, y, z = point.position
+        return self.arrow_worker.submit(self.camera.teleport_vehicle, level, (x, y, z + .35), point.heading,
+                                        still_allowed, f"Teleported to {point.name}.")
+
     def render(self, width, height, now):
         orientation = self.orientation
         if orientation == "camera" and self.camera is None and not self.args.demo:
@@ -1479,6 +1559,12 @@ class Overlay:
             age = min(CAMERA_DISPLAY_LEAD, pose_sample - self.camera_received_at)
             rotation = math.remainder(rotation + self.camera_heading_rate * age, math.tau)
         scale = min(width, height) / (zoom_range * 2)
+        if self.relay_live:
+            locations = self.friend_locations(self.level)
+            if self.friend_pins.labels or locations:
+                view_center = center or ((pose.x, pose.y) if pose else None)
+                self.friend_pins.draw(locations if view_center else (), (width, height),
+                                      view_center or (0, 0), scale, rotation)
         driving = pose is not None and center is None
         software_driving = (driving and not browsing and self.software_presentation
                             and (hardware is None or hardware.disabled))
@@ -1837,6 +1923,12 @@ class Overlay:
             self.startup_notice = None
 
     def close(self):
+        if self.live_timer is not None:
+            self.root.after_cancel(self.live_timer)
+        if self.friend_window:
+            self.friend_window.close()
+        if self.relay_live:
+            self.relay_live.close()
         self.closed = True
         self.dismiss_startup_notice()
         if self.account_window:

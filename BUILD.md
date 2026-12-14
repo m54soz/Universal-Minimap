@@ -14,10 +14,10 @@ Save the public `updates/windows-x64.json` from `windows-app-updates` as `dist/a
 
 ```powershell
 python tools/build_windows_setup.py --app-only --runtime-zip dist\windows-runtime.zip --release BUILD_NUMBER --active-index dist\active-index.json --app-output-dir dist\app
-python tools/verify_windows_publication.py --updates dist\app
+python tools/verify_windows_publication.py --updates dist\app --check-app-source
 ```
 
-Commit the ZIP and `windows-x64.json` together under `updates/` on `windows-app-updates`. Keep previous ZIPs available for clients with a cached index. The client checks size, SHA-256 and build metadata before applying a bundle. Verify **Updates** and the launcher against an older build on the same core.
+Commit the ZIP, `windows-x64.json`, and a `windows-source.txt` containing the exact `main` source commit together under `updates/` on `windows-app-updates`. Keep previous ZIPs available for clients with a cached index. The client checks size, SHA-256 and build metadata before applying a bundle. Verify **Updates** and the launcher against an older build on the same core.
 
 ## Numbered Windows Setup release
 
@@ -34,4 +34,4 @@ Attach `Universal-Minimap-Setup.exe` and the exact `Universal-Minimap-Setup-payl
 
 Record changes, test outcomes, experiments set aside, and open issues under **Unreleased** in `CHANGELOG.md` between uploads. Before publishing an app update or Setup release, move the shipped entries into a heading with its numeric build, such as `## 2026121315`. Include test evidence and link relevant issues or Setup releases. Review the guides and update or close issues as the evidence changes.
 
-Review `.github/workflows/windows.yml` for each version and update its checks when the build, tests, or publication files change. Commit workflow changes to both `main` and `windows-app-updates` together. The feed job checks that the two workflow files match before verifying the app manifest and ZIP. GitHub Actions also runs the Windows source tests and checks the payload and installer for numbered Setup releases. Open **Actions → Windows build and release checks** after publishing and confirm the relevant jobs passed for that build. Run the workflow from `main` with a Setup tag to recheck that release. Record live BeamMP results in the changelog for gameplay changes.
+Review `.github/workflows/windows.yml` for each version and update its checks when the build, tests, or publication files change. Commit workflow changes to both `main` and `windows-app-updates` together. The feed job checks that the workflows match and verifies the manifest and ZIP against the recorded source commit. GitHub Actions also runs the Windows source tests and checks the payload and installer for numbered Setup releases. Open **Actions → Windows build and release checks** after publishing and confirm the relevant jobs passed for that build. Run the workflow from `main` with a Setup tag to recheck that release. Record live BeamMP results in the changelog for gameplay changes.

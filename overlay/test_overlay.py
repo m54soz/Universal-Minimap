@@ -30,8 +30,9 @@ from beamng_data import (Archive, CameraReader, LevelData, LevelLog, LOG_CHUNK, 
                          MotionReceiver, MotionSample, Pose, decode_motion, load_level, previous_multiplayer_state,
                          read_motion_settings)
 from beammp_servers import endpoint_key, match_server, server_label
-from drift import (ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, Polyline, RoadGraph, Route, RouteStore, markers_for,
-                   move_waypoint, plan_route, read_route, road_plan, route_start_pose, sample)
+from drift import (ROAD_COLOR, GUIDE_COLOR, SAVED_COLOR, Leg, Plan, Polyline, RoadGraph, Route, RouteStore,
+                   TeleportStore, insert_waypoint, markers_for, move_waypoint, plan_route, read_route,
+                   remove_waypoint, road_plan, route_start_pose, sample)
 from drift_arrows import ARROW_MODES, DRIFT_COLOR, ROUTE_COLORS, RoadArrows, marker_color
 from drift_editor import DriftEditor
 from install_overlay import INSTALL_FILES, copy_legacy_sync, documents_install, install
@@ -53,7 +54,8 @@ from relay_catalog import (BRIDGE_FORMAT, CatalogError, CatalogRoute, FolderCata
                            restore_published_route, route_backdrop)
 from relay_routes import export_route, relay_url
 from relay_maps import encode_archive_map, export_map_cache, import_map_cache
-from relay_link import LinkError, RelayAccess, fetch_sync_key, inspect_account, start_link, wait_for_approval
+from relay_link import (LOCATION, LOCATIONS, PRESENCE, LinkError, RelayAccess, RelayLive, exchange_locations,
+                        fetch_sync_key, inspect_account, start_link, wait_for_approval)
 from relay_sync import RelaySync
 from relay_upload import (RelayAccount, SyncKey, UploadResult, account_path, download_map_cache, read_linked_account,
                           read_sync_key, read_upload_code, save_contributor_name, save_linked_account, save_sync_key,
@@ -687,6 +689,7 @@ class OverlayTests(unittest.TestCase):
 
     def test_native_frame_marks_the_overlay_ready_for_the_update_launcher(self):
         overlay = Overlay.__new__(Overlay)
+        overlay.relay_live = None
         overlay.args = SimpleNamespace(demo=True)
         overlay.orientation = "vehicle"
         overlay.camera = overlay.camera_yaw = overlay.scene = overlay.roads = overlay.catalog = None
@@ -709,6 +712,7 @@ class OverlayTests(unittest.TestCase):
 
     def test_driving_frames_keep_one_job_and_discard_a_frame_after_the_view_changes(self):
         overlay = Overlay.__new__(Overlay)
+        overlay.relay_live = None
         overlay.args = SimpleNamespace(demo=True)
         overlay.orientation = "vehicle"
         overlay.camera = overlay.camera_yaw = overlay.scene = overlay.roads = overlay.catalog = None
@@ -769,6 +773,7 @@ class OverlayTests(unittest.TestCase):
 
     def test_software_turn_keeps_its_deadline_and_uses_the_same_bounded_angle_for_map_and_view(self):
         overlay = Overlay.__new__(Overlay)
+        overlay.relay_live = None
         overlay.args = SimpleNamespace(demo=False)
         overlay.orientation, overlay.level = "vehicle", "fixture"
         overlay.camera = overlay.camera_yaw = overlay.catalog = overlay.scene = None
@@ -2661,7 +2666,12 @@ class OverlayTests(unittest.TestCase):
             self.assertEqual(len(list(cache.glob("*.json.gz"))), 1)
             with patch.object(Archive, "read", side_effect=AssertionError("Reparsed unchanged map assets")):
                 self.assertEqual(load_level(root, root, "fixture", cache).roads[0][0], data.roads[0][0])
+            shared = root / "shared"
+            first = load_level(root, root, "fixture", cache, shared).source_fingerprint
+            archive.touch()
+            self.assertEqual(load_level(root, root, "fixture", cache, shared).source_fingerprint, first)
             put_road([150, 500, 0, 8])
+            self.assertNotEqual(load_level(root, root, "fixture", cache, shared).source_fingerprint, first)
             self.assertEqual(load_level(root, root, "fixture", cache).roads[0][0][-1], [150, 500, 0, 8])
             next(cache.glob("*.json.gz")).write_bytes(b"corrupted")
             self.assertEqual(load_level(root, root, "fixture", cache).roads[0][0][-1], [150, 500, 0, 8])
@@ -2903,7 +2913,8 @@ class OverlayTests(unittest.TestCase):
         editor.export_button, editor.versions_button = Mock(), Mock()
         editor.route_title = Mock()
         editor.start_button, editor.start_visible = Mock(), False
-        editor.move_button, editor.move_history = Mock(), []
+        editor.waypoint_buttons = {name: Mock() for name in ("move", "insert", "remove")}
+        editor.move_history = []
         editor.loop_button, editor.undo_button, editor.clear_button = Mock(), Mock(), Mock()
         editor.show_button.cget.return_value = "normal"
         editor.graph_for_scene = lambda: RoadGraph([])
@@ -4795,6 +4806,103 @@ class OverlayTests(unittest.TestCase):
         self.assertEqual(moved.line[moved.vertices[3]:], tuple(line[6:]))
         self.assertEqual(tuple(moved.line[i][:3] for i in moved.vertices), tuple(p[:3] for p in moved.waypoints))
         self.assertEqual(move_waypoint(route, plan, 2, (80, 80, 4), road, 10).issue, "offroad")
+
+    def test_insert_waypoint_keeps_earlier_and_later_legs(self):
+        pins = ((0, 0, 4), (40, 0, 4), (80, 0, 4), (120, 0, 4))
+        line = ((*pins[0], 8), (17, 2, 4, 8), (*pins[1], 8), (*pins[2], 8), (97, 3, 4, 8), (*pins[3], 8))
+        route = Route(pins, line=line, vertices=(0, 2, 3, 5), title="Original")
+        roads = RoadGraph([([(0, 0, 4, 8), (120, 0, 4, 8)], 1)])
+        before = plan_route(route, roads)
+        draft, result = insert_waypoint(route, before, 2, (57, 1, 4), roads, 10)
+        self.assertFalse(result.issue)
+        self.assertEqual(draft.points, (*pins[:2], (57, 1, 4), *pins[2:]))
+        self.assertEqual(result.line[:result.vertices[1] + 1], line[:3])
+        self.assertEqual(result.line[result.vertices[3]:], line[3:])
+        self.assertEqual(route.line, line)
+
+    def test_remove_waypoint_keeps_existing_path_and_rotates_loop_start(self):
+        pins = ((0, 0, 4), (40, 0, 4), (40, 40, 4), (0, 40, 4))
+        line = ((*pins[0], 8), (19, 2, 4, 8), (*pins[1], 8), (*pins[2], 8), (*pins[3], 8), (*pins[0], 8))
+        loop = Route(pins, loop=True, line=line, vertices=(0, 2, 3, 4))
+        preview = plan_route(loop, None)
+        middle, unpinned = remove_waypoint(loop, preview, 1, None)
+        self.assertEqual(middle.points, (pins[0], *pins[2:]))
+        self.assertEqual(unpinned.line, line)
+        self.assertEqual(unpinned.vertices, (0, 3, 4))
+        rotated, result = remove_waypoint(loop, preview, 0, None)
+        self.assertEqual(asdict(rotated)["points"], pins[1:])
+        self.assertEqual(result.line, (*line[2:], *line[1:3]))
+        self.assertEqual(result.line[0], result.line[-1])
+
+    def test_saved_teleports_round_trip_and_are_map_scoped(self):
+        with TemporaryDirectory() as folder:
+            store = TeleportStore(Path(folder))
+            pin = store.add("italy", "Runway", (102.5, -250, 80), .25)
+            self.assertEqual(TeleportStore(Path(folder)).load("italy"), [pin])
+            self.assertEqual(store.load("west_coast_usa"), [])
+            store.add("west_coast_usa", "Runway", (90, -15, 27), .32)
+            with self.assertRaisesRegex(ValueError, "already uses"):
+                store.add("italy", "runway", (0, 0, 0), 0)
+            self.assertEqual(store.load("italy"), [pin])
+
+    def test_relay_offline_presence_and_explicit_friend_sharing(self):
+        with patch("relay_link.ThreadPoolExecutor") as executor, patch("relay_link.request_live") as api:
+            def immediate(work, *args, **kwargs):
+                future = Future()
+                future.set_result(work(*args, **kwargs))
+                return future
+
+            executor.return_value.submit.side_effect = immediate
+            api.side_effect = lambda path, **_: {"locations": []} if path == LOCATIONS else {"ok": True}
+            live = RelayLive()
+            live.tick(0)
+            initial = {"session_id": live.presence_id, "mode": "offline"}
+            api.assert_called_once_with(PRESENCE, token=None, body=initial)
+            api.reset_mock()
+            live.account_changed(SimpleNamespace(token="fixture"), True)
+            live.set_map(("italy", "d" * 64), Pose(1, 2, 3, 10, math.pi))
+            live.tick(1)
+            self.assertNotEqual(live.presence_id, initial["session_id"])
+            self.assertNotIn(LOCATION, [request.args[0] for request in api.call_args_list])
+            live.start_sharing()
+            session = live.sharing
+            live.tick(2)
+            live.tick(3)
+            queued = live.stopped
+            api.assert_any_call(LOCATION, token="fixture", body={"action": "enable", "session_id": session})
+            api.assert_any_call(LOCATION, token="fixture", body={"action": "update", "session_id": session,
+                                "map_id": "italy", "fingerprint": "d" * 64, "x": 1, "y": 2, "heading": 180})
+            live.set_map(("west_coast_usa", None), None)
+            api.assert_any_call(LOCATION, token="fixture", body={"action": "clear", "session_id": session})
+            self.assertIsNone(live.sharing)
+            self.assertTrue(queued.is_set())
+            api.reset_mock()
+            exchange_locations("fixture", session, ("italy", "d" * 64), Pose(1, 2, 3, 10, 0), queued)
+            api.assert_called_once_with(LOCATIONS, token="fixture", query={"map": "italy", "fingerprint": "d" * 64})
+
+    def test_friend_location_query_uses_exact_scope_and_sanitizes_markers(self):
+        with patch("relay_link.request_live") as api:
+            api.return_value = {"locations": [{"friend_code": "a" * 32, "nickname": "Driver", "x": -2, "y": 3},
+                                              {"friend_code": "b" * 32, "nickname": "Bad", "x": "5", "y": 0}]}
+            self.assertEqual(exchange_locations("fixture", None, ("italy", None), None),
+                             ((("a" * 32, "Driver", -2, 3),), None))
+            api.assert_called_once_with(LOCATIONS, token="fixture", query={"map": "italy"})
+
+    def test_friend_scope_waits_for_the_loaded_map_content_fingerprint(self):
+        overlay = Overlay.__new__(Overlay)
+        overlay.level = "italy"
+        overlay.args = SimpleNamespace(game=Path("game"), profile=Path("profile"))
+        overlay.scene = SimpleNamespace(level=LevelData("Italy", [], [], [], cache_entry=(Path("cache"), "b" * 64)))
+        overlay.friend_map = overlay.friend_map_job = None
+        future = Future()
+        overlay.raster_cache_worker = Mock()
+        overlay.raster_cache_worker.submit.return_value = future
+        self.assertIsNone(overlay.resolve_friend_map())
+        self.assertIsNone(overlay.resolve_friend_map())
+        future.set_result("c" * 64)
+        self.assertEqual(overlay.resolve_friend_map(), ("italy", "c" * 64))
+        self.assertEqual(overlay.resolve_friend_map(), ("italy", "c" * 64))
+        self.assertEqual(overlay.raster_cache_worker.submit.call_count, 1)
 
     def test_windows_overlay_reenables_input_only_after_passive_style_is_set(self):
         app = Mock()

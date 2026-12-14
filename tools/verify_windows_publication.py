@@ -11,7 +11,8 @@ from urllib.request import urlretrieve
 from zipfile import BadZipFile, ZipFile
 
 from build_windows_setup import (
-    AppBuild, RELEASE_FILE, REPOSITORY, RUNTIME_DIR, SETUP_PAYLOAD, SETUP_TAG, install_files, parse_update_index,
+    AppBuild, CORE_MODULES, RELEASE_FILE, REPOSITORY, RUNTIME_DIR, SETUP_PAYLOAD, SETUP_TAG, SOURCE,
+    install_files, parse_update_index,
 )
 from app_updates import read_bundle
 
@@ -24,15 +25,20 @@ def release_record(build, changelog):
         raise ValueError(f"Add build {build.version} to CHANGELOG.md before publication.")
 
 
-def verify_app(updates, changelog):
+def verify_app(updates, changelog, *, check_source=False):
     index = parse_update_index(json.loads((updates / "windows-x64.json").read_bytes()))
     bundle = updates / index.build.bundle_name
     if bundle.stat().st_size != index.size or sha256(bundle.read_bytes()).hexdigest() != index.digest:
         raise ValueError("The update archive does not match its size and SHA-256 in the index.")
-    build, _ = read_bundle(bundle)
+    build, files = read_bundle(bundle)
     if build != index.build:
         raise ValueError("The update archive and index identify different builds.")
     release_record(build, changelog)
+    if check_source:
+        expected = {name: (SOURCE / name).read_bytes().replace(b"\r\n", b"\n") for name in install_files()
+                    if name.endswith(".py") and name not in CORE_MODULES}
+        if files != expected:
+            raise ValueError("The app bundle does not match the published Python sources.")
     return f"Verified app update **{build.version}** with SHA-256 `{index.digest}`."
 
 
@@ -70,11 +76,12 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--updates", type=Path)
     mode.add_argument("--setup-tag")
+    parser.add_argument("--check-app-source", action="store_true", help="Compare app update modules with this checkout.")
     parser.add_argument("--setup-assets", type=Path, help="Use existing Setup assets instead of downloading them.")
     args = parser.parse_args()
     try:
         if args.updates is not None:
-            result = verify_app(args.updates, args.changelog)
+            result = verify_app(args.updates, args.changelog, check_source=args.check_app_source)
         elif not SETUP_TAG.fullmatch(args.setup_tag) or "-r" not in args.setup_tag:
             raise ValueError("Use a numbered Setup tag such as windows-2026-12-13-r15.")
         elif args.setup_assets is not None:

@@ -10,8 +10,9 @@ INSTALLATION
 FIRST STARTUP
 1. The first launch creates a desktop shortcut named Universal Minimap. Use
    it for future launches. The installed folder also has Start Universal Minimap.cmd.
-2. Choose Use offline mode for local maps and routes. For sharing, click Link
-   Relay account, sign in, and approve the matching code in your browser. Set
+2. Choose Use offline mode for local maps and routes. It sends an anonymous
+   usage signal when Relay is reachable. To sync, click Link Relay account,
+   sign in, and approve the matching code in your browser. Set
    your nickname on Relay if prompted, then click Fetch upload key in the
    minimap. Use the Relay button to switch modes later.
 
@@ -20,7 +21,8 @@ BEAMNG SETTINGS
    127.0.0.1 and leave the port at 4444 for a default setup. If you change the
    port, close and reopen the minimap so it reads the saved setting.
 2. Set the display mode to Borderless or Windowed.
-3. Optional for single-player Camera Up, road arrows, and Go to start. Turn on
+3. Optional for single-player Camera Up, road arrows, Go to start and saved
+   teleports. Turn on
    Enable MCP server in Options > Other > Advanced.
 
 FIRST USE
@@ -31,6 +33,9 @@ FIRST USE
 3. Click Preview for a larger map. Click Drift Route to name a route, place
    waypoints at bends and along your chosen branch, and click Save. With Relay
    online, use Find routes to browse shared routes for the current map.
+4. Open Teleports in Preview to save a named road location and return to it in
+   single-player. Open Friends to add people by code and choose whether to
+   share your position with accepted friends on the same map version.
 
 If movement is missing in BeamMP, try a stock map in single-player first.
 Choose Use offline mode in the minimap if you only want to test the map.

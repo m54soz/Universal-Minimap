@@ -20,6 +20,7 @@ from threading import Lock
 from time import time_ns
 
 from beamng_data import safe_level
+from map_cache import write_bytes
 
 
 MAX_POINTS = 50
@@ -219,6 +220,51 @@ class RouteStore:
 def valid_point(point):
     return (isinstance(point, (tuple, list)) and len(point) == 3
             and all(type(v) in (float, int) and abs(v) <= 1e6 for v in point))
+
+
+@dataclass(frozen=True)
+class SavedTeleport:
+    name: str
+    position: Waypoint
+    heading: float
+
+    @classmethod
+    def read(cls, name, position, heading):
+        if (not isinstance(name, str) or not 1 <= len(name) <= 60 or not name.isprintable()
+                or name != name.strip() or not valid_point(position)
+                or type(heading) not in (int, float) or not -math.pi <= heading <= math.pi):
+            raise ValueError("Invalid saved teleport.")
+        return cls(name, tuple(position), heading)
+
+
+class TeleportStore:
+    def __init__(self, folder):
+        self.files = RouteStore(folder)
+
+    def load(self, level):
+        try:
+            data = json.loads(self.files.file(level).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return []
+        if (not isinstance(data, dict) or data.get("level") != level
+                or not isinstance(data.get("teleports"), list)):
+            raise ValueError("Invalid saved teleports.")
+        points = []
+        for row in data["teleports"]:
+            if not isinstance(row, dict):
+                raise ValueError("Invalid saved teleport.")
+            points.append(SavedTeleport.read(row.get("name"), row.get("position"), row.get("heading")))
+        return points
+
+    def add(self, level, name, position, heading):
+        point = SavedTeleport.read(name, position, heading)
+        points = self.load(level)
+        if any(saved.name.casefold() == point.name.casefold() for saved in points):
+            raise ValueError("A teleport already uses that name on this map.")
+        points.append(point)
+        data = {"level": level, "teleports": [vars(saved) for saved in points]}
+        write_bytes(self.files.file(level), json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8"))
+        return point
 
 
 def read_route(entry):
@@ -904,21 +950,56 @@ def extend_line(line, section, target):
 
 def move_waypoint(route, preview, index, target, graph, radius):
     points = (*route.points[:index], target, *route.points[index + 1:])
-    if preview.issue or len(preview.vertices) != len(points) or len(points) == 1:
-        return plan_route(replace(route, points=points, line=(), vertices=()), graph, radius=radius)
+    edited = replace(route, points=points, line=(), vertices=())
+    sources = [*range(index), None, *range(index + 1, len(points))]
+    return rebuild_waypoint_legs(route, edited, preview, sources, index, graph, radius)
 
-    anchor = graph.waypoint_match(target, radius, index in route.gaps)
-    if anchor is None and index not in route.gaps:
+
+def insert_waypoint(route, preview, index, target, graph, radius):
+    gaps = tuple(gap + (gap >= index) for gap in route.gaps)
+    edited = replace(route, points=(*route.points[:index], target, *route.points[index:]),
+                     line=(), gaps=gaps, vertices=())
+    sources = [*range(index), None, *range(index, len(route.points))]
+    return edited, rebuild_waypoint_legs(route, edited, preview, sources, index, graph, radius)
+
+
+def remove_waypoint(route, preview, index, graph):
+    points = (*route.points[:index], *route.points[index + 1:])
+    loop = route.loop and len(points) >= 3
+    # Gaps mark the incoming leg. If its endpoint is removed, the merged
+    # leg still contains that gap unless the gap fell before the new start.
+    gaps = tuple(sorted({gap - (gap > index) for gap in route.gaps
+                         if 0 < gap - (gap > index) < len(points)}))
+    edited = replace(route, points=points, loop=loop, line=(), gaps=gaps, vertices=())
+    if not points or len(preview.vertices) != len(route.points) or preview.issue:
+        return edited, plan_route(edited, graph)
+    kept = [vertex for slot, vertex in enumerate(preview.vertices) if slot != index]
+    first, last = kept[0], kept[-1]
+    if loop:
+        line = (*preview.line[first:], *preview.line[1:first + 1])
+    else:
+        line = preview.line[first:last + 1]
+    vertices = tuple(vertex - first for vertex in kept)
+    return edited, road_plan([line[vertex] for vertex in vertices], line, vertices=vertices)
+
+
+def rebuild_waypoint_legs(original, edited, preview, sources, changed, graph, radius):
+    if preview.issue or len(preview.vertices) != len(original.points) or len(edited.points) == 1:
+        return plan_route(edited, graph, radius=radius)
+
+    target = edited.points[changed]
+    anchor = graph.waypoint_match(target, radius, changed in edited.gaps)
+    if anchor is None and changed not in edited.gaps:
         return replace(preview, issue="offroad")
-    waypoints = [preview.line[i] for i in preview.vertices]
-    waypoints[index] = (*target, anchor[1][3] if anchor else 0)
+    waypoints = [(*target, anchor[1][3] if anchor else 0) if slot is None
+                 else preview.line[preview.vertices[slot]] for slot in sources]
     line, vertices = [waypoints[0]], [0]
-    count = len(points) - 1 + int(route.loop and len(points) >= 3)
+    count = len(waypoints) - 1 + int(edited.loop and len(waypoints) >= 3)
     for start in range(count):
-        end = (start + 1) % len(points)
-        if index in (start, end):
+        end = (start + 1) % len(waypoints)
+        if changed in (start, end):
             first, last = waypoints[start], waypoints[end]
-            gaps = tuple(i for i, original in enumerate((start, end)) if original in route.gaps)
+            gaps = tuple(i for i, slot in enumerate((start, end)) if slot in edited.gaps)
             pinned = Plan([first], [], 0.0, (first,), vertices=(0,))
             leg = plan_route(Route((first[:3], last[:3]), gaps=gaps), graph,
                              radius=MAX_WAYPOINT_SNAP, prefix=pinned)
@@ -926,8 +1007,8 @@ def move_waypoint(route, preview, index, target, graph, radius):
                 return replace(preview, issue=leg.issue)
             extend_line(line, leg.line[1:-1], last)
         else:
-            stop = preview.vertices[end] + 1 if end else len(preview.line)
-            line.extend(preview.line[preview.vertices[start] + 1:stop])
+            stop = preview.vertices[sources[end]] + 1 if end else len(preview.line)
+            line.extend(preview.line[preview.vertices[sources[start]] + 1:stop])
         if end:
             vertices.append(len(line) - 1)
     return road_plan(waypoints, tuple(line), vertices=tuple(vertices))

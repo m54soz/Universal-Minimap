@@ -10,8 +10,10 @@ from threading import Event
 from time import perf_counter
 import tkinter as tk
 
+from drift import MAX_WAYPOINT_SNAP, TeleportStore
 from native_raster import pack_pixels
 from relay_catalog import map_label
+from tooltips import tooltip
 from windows import PresentationTimer, ZoomKeys, set_worker_background
 from preview_composition import RetainedPreviewTarget
 import ui_theme as theme
@@ -35,6 +37,40 @@ def fitted_view(points):
         elif y > north:
             north = y
     return ((west + east) / 2, (south + north) / 2), max(20, max(east - west, north - south) * 0.62)
+
+
+class FriendPins:
+    """Keep friend markers above either the Tk or DirectComposition map."""
+
+    def __init__(self, canvas):
+        self.canvas = canvas
+        self.labels = {}
+
+    def draw(self, points, size, center, scale, rotation=0.0):
+        if not self.labels and not points:
+            return
+        from render import map_projection
+
+        project = map_projection(size, *center, scale, rotation)
+        visible = set()
+        for code, name, x, y in points:
+            left, top = project(x, y)
+            if 2 <= left < size[0] - 2 and 2 <= top < size[1] - 2:
+                visible.add(code)
+                position = round(left), round(top)
+                previous = self.labels.get(code)
+                if previous is None:
+                    label = tk.Label(self.canvas.master, bg=theme.BG, fg=theme.ACCENT, padx=3, font=(theme.FONT, 8))
+                else:
+                    label, old_name, old_position = previous
+                    if name == old_name and position == old_position:
+                        continue
+                label.configure(text="● " + (name if len(name) <= 20 else name[:19] + "…"))
+                label.place(in_=self.canvas, x=position[0], y=position[1], anchor="center")
+                label.lift()
+                self.labels[code] = label, name, position
+        for code in self.labels.keys() - visible:
+            self.labels.pop(code)[0].destroy()
 
 
 @dataclass(frozen=True)
@@ -965,6 +1001,129 @@ class SoftwareDrivingSurface(NativePreview):
         self.last_presented = presented
 
 
+class PreviewTeleports:
+    def __init__(self, preview):
+        self.preview, self.view = preview, preview.view
+        self.store = TeleportStore(preview.view.data_folder / "teleports")
+        self.pending = self.job = None
+        self.placing = False
+        self.panel = tk.Frame(preview.window, bg=theme.PANEL, padx=18, pady=8)
+        self.panel.pack(fill="x", before=preview.canvas)
+        self.saved = theme.menu_button(self.panel, "Saved teleports ▾")
+        self.menu = theme.menu(self.saved, postcommand=self.fill_menu)
+        self.saved.configure(menu=self.menu)
+        self.saved.pack(side="left")
+        new = self.view.button(self.panel, "New teleport", self.place)
+        new.pack(side="left", padx=5)
+        tooltip(new, "Click a road on this map to place a named teleport.")
+        self.name = theme.entry(self.panel, width=20)
+        self.name.pack(side="left", padx=5)
+        self.name.bind("<ButtonPress-1>", self.focus_name)
+        self.name.bind("<FocusOut>", lambda _event: preview.keys.end_text_input())
+        self.name.bind("<Return>", lambda _event: self.save())
+        self.save_button = self.view.button(self.panel, "Save", self.save, role="primary")
+        self.save_button.configure(state="disabled")
+        self.save_button.pack(side="left")
+        self.message = tk.Label(self.panel, text="Go to a saved location in single-player.", bg=theme.PANEL,
+                                fg=theme.MUTED, anchor="w", wraplength=300)
+        self.message.pack(side="left", padx=8, fill="x", expand=True)
+        self.pin = tk.Label(preview.window, text="◆", bg=theme.BG, fg=theme.ACCENT, padx=2)
+
+    def focus_name(self, _event=None):
+        if self.preview.keys.begin_text_input():
+            self.name.focus_set()
+            return None
+        return "break"
+
+    def place(self):
+        self.placing = True
+        self.message.configure(text="Click a road for the new teleport.")
+
+    def pick(self, x, y, scale):
+        if not self.placing or self.preview.map_id != self.view.level:
+            return
+        graph = self.view.drift.graph_for_scene()
+        pose = self.view.pose
+        if graph is None:
+            self.message.configure(text="Preparing the road data…")
+            return
+        height = pose.z if pose else 0.0
+        hit = graph.snap((x, y, height), max(2, min(MAX_WAYPOINT_SNAP, 8 / scale)))
+        if hit is None:
+            self.message.configure(text="Click closer to a road.")
+            return
+        _, point = hit
+        self.pending = point[:3], math.remainder(pose.heading, math.tau) if pose else 0.0
+        self.placing = False
+        self.message.configure(text="Name this teleport, then save it.")
+        self.save_button.configure(state="normal")
+        self.focus_name()
+
+    def save(self):
+        if self.pending is None or self.preview.map_id != self.view.level:
+            return
+        try:
+            point = self.store.add(self.preview.map_id, self.name.get().strip(), *self.pending)
+        except (OSError, ValueError) as error:
+            self.message.configure(text=str(error) if isinstance(error, ValueError) else "Could not save this teleport.")
+            return
+        self.pending = None
+        self.pin.place_forget()
+        self.preview.keys.end_text_input()
+        self.name.delete(0, "end")
+        self.save_button.configure(state="disabled")
+        self.message.configure(text=f"Saved {point.name}.")
+
+    def fill_menu(self):
+        self.menu.delete(0, "end")
+        try:
+            points = self.store.load(self.preview.map_id)
+        except (OSError, ValueError):
+            self.menu.add_command(label="Saved teleports unavailable", state="disabled")
+            return
+        if not points:
+            self.menu.add_command(label="No saved teleports", state="disabled")
+        can_go = self.view.teleport_allowed(self.preview.map_id)
+        for point in points:
+            self.menu.add_command(label=point.name, command=lambda point=point: self.go(point),
+                                  state="normal" if can_go else "disabled")
+        if points and not can_go:
+            self.message.configure(text="Enable BeamNG MCP in single-player to teleport.")
+
+    def go(self, point):
+        if self.job is not None or not self.view.teleport_allowed(self.preview.map_id):
+            return
+        self.job = self.view.teleport_to_saved(self.preview.map_id, point, self.preview)
+        self.message.configure(text=f"Teleporting to {point.name}…")
+        self.preview.window.after(25, self.finish)
+
+    def finish(self):
+        if self.preview.teleports is not self:
+            return
+        if self.job.done():
+            try:
+                message = self.job.result()
+            except (OSError, ValueError):
+                message = "BeamNG did not confirm the teleport."
+            self.message.configure(text=message)
+            self.job = None
+        else:
+            self.preview.window.after(25, self.finish)
+
+    def draw(self, viewport):
+        if self.pending is None:
+            return
+        x, y, _ = self.pending[0]
+        width, height = viewport.size
+        xp = width / 2 + (x - viewport.center[0]) * viewport.scale
+        yp = height / 2 + (viewport.center[1] - y) * viewport.scale
+        if 0 <= xp < width and 0 <= yp < height:
+            self.pin.place(in_=self.preview.canvas, x=round(xp), y=round(yp), anchor="center")
+            self.pin.lift()
+        else:
+            self.pin.place_forget()
+
+
 class MapPreview:
     def __init__(self, overlay, route, title, saved, *, map_id=None, map_name=None, map_fingerprint=None,
                  load_scene=None, scene=None, library=None):
@@ -996,6 +1155,7 @@ class MapPreview:
         self.map_fingerprint = map_fingerprint
         self.preview_scene = scene
         self.library = library
+        self.teleports = None
         self.cancelled = Event()
         self.worker = ThreadPoolExecutor(max_workers=2 if self.external_map else 1, thread_name_prefix="map-preview")
         self.scene_job = self.worker.submit(load_scene, self.cancelled) if load_scene else None
@@ -1025,10 +1185,16 @@ class MapPreview:
         overlay.button(header, "Close maps" if library else "Close preview", overlay.close_preview).pack(side="right")
         self.fit_button = overlay.button(header, "Fit route" if route else "Fit map", self.fit)
         self.fit_button.pack(side="right", padx=8)
+        self.teleport_button = overlay.button(header, "Teleports", self.open_teleports)
+        if not self.external_map and not self.library and not overlay.args.demo:
+            self.teleport_button.pack(side="right", padx=(0, 3))
+        if not self.library and overlay.relay_live and overlay.relay_live.token:
+            overlay.button(header, "Friends", overlay.open_friends).pack(side="right", padx=(0, 3))
         self.edit_button = overlay.button(header, "Edit route", overlay.open_route_editor, role="primary")
         tk.Frame(self.window, height=1, bg=theme.DIVIDER).pack(fill="x")
         self.canvas = tk.Canvas(self.window, bg=theme.MAP_BG, borderwidth=0, highlightthickness=0, cursor="fleur")
         self.canvas.pack(fill="both", expand=True)
+        self.friend_pins = FriendPins(self.canvas)
         hud = getattr(overlay, "hardware_map", None)
         self.native = (NativePreview(self.canvas, software=hud is None or hud.disabled, retain_previous=True,
                                      retained=True)
@@ -1088,10 +1254,19 @@ class MapPreview:
         self.edit_button.pack(side="right")
 
     def edit_route(self, editor, name, state):
+        if self.teleports is not None:
+            self.teleports.panel.destroy()
+            self.teleports.pin.destroy()
+            self.teleports = None
+        self.teleport_button.pack_forget()
         self.disable_retained_preview()
         self.edit_button.pack_forget()
         self.heading.configure(text=f"Edit drift route · {self.map_name}")
         editor.mount(self, name, state)
+
+    def open_teleports(self):
+        if self.teleports is None and not self.library and self.map_id == self.view.level:
+            self.teleports = PreviewTeleports(self)
 
     def editor_changed(self):
         plan = self.editor.preview
@@ -1177,7 +1352,13 @@ class MapPreview:
         self.request_view_update()
 
     def end_pan(self, event):
+        drag = self.drag_start
         self.drag_start = None
+        if self.teleports and drag and math.hypot(event.x - drag[0], event.y - drag[1]) < 5:
+            _, _, center, metres_per_pixel = drag
+            x = center[0] + (event.x - self.canvas.winfo_width() / 2) * metres_per_pixel
+            y = center[1] - (event.y - self.canvas.winfo_height() / 2) * metres_per_pixel
+            self.teleports.pick(x, y, 1 / metres_per_pixel)
 
     def request_view_update(self):
         if self.timer is not None and not self.input_update and self.keys.visible is not False:
@@ -1602,6 +1783,12 @@ class MapPreview:
             if self.presented and self.first_presented_at is None:
                 self.first_presented_at = perf_counter()
             self.draw_player_marker()
+        if self.presented:
+            visible = self.presented[0]
+            if self.teleports:
+                self.teleports.draw(visible)
+            points = self.view.friend_locations(self.map_id) if not self.external_map else ()
+            self.friend_pins.draw(points, visible.size, visible.center, visible.scale)
         if not self.job and self.needs_frame(*key):
             editor = self.editor
             route = editor.preview if editor else self.route
